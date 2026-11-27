@@ -11055,6 +11055,13 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
+            // The present list above (and the frame's own lists) may still be
+            // on the send thread (`VICTORY_SEND_THREAD`); `Present` goes on the
+            // same queue directly, so it must wait for them or the card writes
+            // a back buffer the compositor already holds (device removed with
+            // DXGI_ERROR_ACCESS_DENIED on the 3070, 2026-11-27). At once with
+            // the switch off.
+            send_thread::wait_idle();
             match paced {
                 Some(paced) => fsr_fg_present::present_paced(&p.swap_chain, paced),
                 None => {

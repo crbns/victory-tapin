@@ -288,6 +288,8 @@ impl Host {
             }
             return Some(false);
         }
+        // Its list may still be on the send thread: Present must come after it.
+        super::send_thread::wait_idle();
         // SAFETY: our swap chain, its back buffer drawn and sent.
         let now = unsafe { p.swap_chain.Present(0, DXGI_PRESENT(0)) };
         if now.is_err() {
