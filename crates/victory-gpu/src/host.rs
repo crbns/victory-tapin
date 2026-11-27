@@ -765,6 +765,40 @@ fn card_clock_watch(clock: &'static CardClock) {
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
+/// Runs the frame meter's lines of the second (`lines`) here, or with
+/// `VICTORY_METER_THREAD=1` on a thread of ours (off by default; 7900XTX
+/// 122d3546: the per-second part of the meter took about 3 ms on the
+/// submitting thread there, run ask-1). Lines given while the thread is
+/// still at the last ones wait their turn.
+fn meter_lines(lines: impl FnOnce() + Send + 'static) {
+    type Lines = Box<dyn FnOnce() + Send>;
+    static TO: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Lines>>> = std::sync::OnceLock::new();
+    if !crate::asked_for!("VICTORY_METER_THREAD") {
+        lines();
+        return;
+    }
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<Lines>();
+        std::thread::Builder::new()
+            .name("victory-meter".into())
+            .spawn(move || {
+                while let Ok(lines) = from.recv() {
+                    lines();
+                }
+            })
+            .ok()
+            .map(|_| to)
+    });
+    match to {
+        Some(to) => {
+            if let Err(back) = to.send(Box::new(lines)) {
+                (back.0)();
+            }
+        }
+        None => lines(),
+    }
+}
+
 fn card_clock_line(frames: f64, ms: f64) {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
@@ -9283,7 +9317,9 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
+        // (Renderer port #6's planning: on the threads beside, whatever their
+        // number, `VICTORY_PORT_GUARD_PLAN`.)
+        let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
         if !many {
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !lean::polled(lean::Poll::Front, shadow, *from, *to - *from));
@@ -9439,7 +9475,10 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        // Renderer port #6's planning (`VICTORY_PORT_GUARD_PLAN`): looked at
+        // on the threads beside, below.
+        let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
+        if light && self.refreshes.len() <= FEW && !beside {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             self.refreshes.retain(|(shadow, from, to)| !lean::polled(lean::Poll::Barrier, shadow, *from, *to - *from));
@@ -9472,9 +9511,9 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 // Up to FEW copies (the retain above has run): tried here
                 // first ([`lean::spread`]); the heap's thousands are not.
-                lean::spread(refreshes.len(), refreshes.len() <= FEW, move |i| {
+                lean::spread(refreshes.len(), refreshes.len() <= FEW && !beside, move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && lean::polled(lean::Poll::Barrier, shadow, *from, *to - *from) {
+                    if (refreshes.len() > FEW || beside) && lean::polled(lean::Poll::Barrier, shadow, *from, *to - *from) {
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
@@ -10115,6 +10154,17 @@ impl Meter {
             stats.row(&mut self.frame_ms, &row);
             self.frame_ms.clear();
         }
+        // The lines of every second and of every five (some forty lines,
+        // sorting, system calls) on a thread of ours with
+        // `VICTORY_METER_THREAD=1` ([`meter_lines`]); their counters are
+        // taken there, a moment after the frames counted.
+        let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
+        if five {
+            self.logged = std::time::Instant::now();
+        }
+        #[cfg(feature = "diagnostics")]
+        let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
+        let lines = move || {
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -10137,6 +10187,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        crate::watch::guard_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
@@ -10212,8 +10263,7 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
-            self.logged = std::time::Instant::now();
+        if five {
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -10515,8 +10565,8 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
-                traffic::line(self.copy_stats_frames as f64);
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                traffic::line(copy_stats_frames);
+                crate::copystat::log(copy_stats_frames);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",
@@ -10525,6 +10575,8 @@ impl Meter {
                 }
             }
         }
+        };
+        meter_lines(lines);
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
