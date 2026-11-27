@@ -8519,6 +8519,7 @@ fn submit_split_line(frames: f64) {
     send_thread::line(frames);
     crate::watch::ask_line(frames);
     crate::shadow::wide_line(frames);
+    crate::fastcopy::line(frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
@@ -9510,6 +9511,20 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_as(dst, src, len, title_dst, false);
+}
+
+/// [`copy_mapped`] into memory of ours that nothing on the CPU reads after
+/// (a host copy's CPU side, upload memory): with `VICTORY_REFRESH_FAST=1`
+/// its stores pass the caches (`crate::fastcopy`); else as `copy_mapped`.
+pub(crate) fn copy_mapped_streamed(dst: *mut u8, src: *const u8, len: usize) {
+    copy_mapped_as(dst, src, len, false, crate::fastcopy::on());
+}
+
+/// [`copy_mapped`]; `stream`: [`copy_mapped_streamed`]'s (never into title
+/// memory).
+fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
+    let stream = stream && !title_dst;
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -9547,7 +9562,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let since = crate::watch::changes();
     // (A title destination that is away only while the runtime changes a
     // mapping beside it is written when that is done.)
-    let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
+    let whole = read(src, dst, len, stream) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len, false));
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
@@ -9565,9 +9580,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
     if !title_dst && len >= 64 << 10 {
-        read_sparse(src, dst, len);
+        read_sparse(src, dst, len, stream);
     } else {
-        read_pieces(src, dst, len);
+        read_pieces(src, dst, len, stream);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
@@ -9575,7 +9590,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
-fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+fn read_sparse(src: *const u8, dst: *mut u8, len: usize, stream: bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -9605,7 +9620,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(plain);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces(at, to, remaining, stream);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
@@ -9613,23 +9628,23 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
             unsafe { to.write_bytes(0, n) };
-        } else if !read(at, to, n) {
+        } else if !read(at, to, n, stream) {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            read_pieces(at, to, n, stream);
         }
         offset += n;
     }
 }
 
-fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+fn read_pieces(src: *const u8, dst: *mut u8, len: usize, stream: bool) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
-        if !read(at as *const u8, to, n) {
+        if !read(at as *const u8, to, n, stream) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
+                if !read(at as *const u8, to, n, stream) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
                     zero(to, n);
@@ -9658,7 +9673,7 @@ fn zero(to: *mut u8, n: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
-    read(src, dst.as_mut_ptr(), dst.len())
+    read(src, dst.as_mut_ptr(), dst.len(), false)
 }
 
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
@@ -9704,7 +9719,9 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
-fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+/// `stream`: into memory of ours nothing on the CPU reads after
+/// ([`copy_mapped_streamed`]).
+fn read(src: *const u8, dst: *mut u8, len: usize, stream: bool) -> bool {
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
@@ -9713,7 +9730,10 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         while done < len {
             let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
             let (mut from_pages, mut n) = (soft.read)(at as usize, to, len - done);
-            if !from_pages && n != 0 && !read_plain(at, to, n) {
+            if stream && from_pages {
+                crate::fastcopy::add(crate::fastcopy::C::SoftBytes, n as u64);
+            }
+            if !from_pages && n != 0 && !read_plain(at, to, n, stream) {
                 // (Mapped so between the question and the read: once more.)
                 (from_pages, n) = (soft.read)(at as usize, to, len - done);
                 if !from_pages {
@@ -9730,13 +9750,26 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // (The kernel's read does not fault into the handler that makes lazily
     // mapped title memory real.)
     crate::watch::materialize(src as usize, len);
-    read_plain(src, dst, len)
+    read_plain(src, dst, len, stream)
 }
 
 /// [`read`] of memory the host has mapped, or has not.
-fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
+fn read_plain(src: *const u8, dst: *mut u8, len: usize, stream: bool) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if stream && crate::safecopy::on() {
+        use crate::fastcopy::{C, add};
+        let began = std::time::Instant::now();
+        // SAFETY: the destination is mapped writable memory of ours of `len`
+        // bytes that nothing else writes meanwhile (`copy_mapped_streamed`);
+        // a source page that is not there fails the copy. `stream` is only
+        // asked with `crate::fastcopy::on`, which checked for AVX2.
+        let whole = unsafe { crate::fastcopy::copy(dst, src, len) };
+        add(C::StreamNs, began.elapsed().as_nanos() as u64);
+        add(C::StreamBytes, len as u64);
+        add(C::StreamCalls, 1);
+        return whole;
+    }
     if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.

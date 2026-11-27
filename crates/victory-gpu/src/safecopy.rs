@@ -404,6 +404,10 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
+    // The stream copy of `VICTORY_REFRESH_FAST` fails the same way.
+    if let Some(exit) = crate::fastcopy::failing_exit(at) {
+        return Some(exit);
+    }
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);

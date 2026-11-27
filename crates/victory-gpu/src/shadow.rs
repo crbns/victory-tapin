@@ -4549,8 +4549,26 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        if !crate::fastcopy::on() {
+            return self.update_free_untimed(from, to);
+        }
+        use crate::fastcopy::{C, add};
+        let began = std::time::Instant::now();
+        let copied = self.update_free_untimed(from, to);
+        add(C::RefreshNs, began.elapsed().as_nanos() as u64);
+        add(C::Refreshes, 1);
+        copied
+    }
+
+    /// [`Shadow::update_free`] without the clock.
+    fn update_free_untimed(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let asked = crate::fastcopy::on().then(std::time::Instant::now);
+            let writes = crate::watch::writes(from, to, true);
+            if let Some(asked) = asked {
+                crate::fastcopy::add(crate::fastcopy::C::WatchNs, asked.elapsed().as_nanos() as u64);
+            }
+            if let Some((now, written)) = writes {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -4793,6 +4811,7 @@ impl Shadow {
                     self.copy(from, to);
                     continue;
                 }
+                let began = crate::fastcopy::on().then(std::time::Instant::now);
                 title.resize(to - from, 0);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
@@ -4813,6 +4832,10 @@ impl Shadow {
                         self.card_changed(at - start, next - start);
                     }
                     at = next;
+                }
+                if let Some(began) = began {
+                    crate::fastcopy::add(crate::fastcopy::C::LandedNs, began.elapsed().as_nanos() as u64);
+                    crate::fastcopy::add(crate::fastcopy::C::LandedBytes, (to - from) as u64);
                 }
             }
         });
@@ -4854,7 +4877,14 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole {
+                    vec![(0, n)]
+                } else if crate::fastcopy::on() {
+                    // The same runs, compared 32 bytes at a time.
+                    word_runs(at, held, title)
+                } else {
+                    dword_runs(at, held, title, 0)
+                };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -4888,6 +4918,13 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if crate::fastcopy::on() {
+            // Nothing on the CPU reads the copy after (the card does): the
+            // stores pass the caches (`crate::fastcopy`).
+            let began = std::time::Instant::now();
+            crate::host::copy_mapped_streamed(at, from as *const u8, to - from);
+            crate::fastcopy::add(crate::fastcopy::C::CopyNs, began.elapsed().as_nanos() as u64);
+            crate::fastcopy::add(crate::fastcopy::C::CopyBytes, (to - from) as u64);
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
