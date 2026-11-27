@@ -4127,6 +4127,8 @@ pub(crate) mod passmeter;
 pub(crate) mod mirror;
 pub(crate) mod indirects;
 mod font;
+/// The present's side of FidelityFX frame generation (`VICTORY_FSR_FG`).
+mod fsr_fg_present;
 mod lean;
 mod menu;
 mod panel;
@@ -5997,6 +5999,7 @@ impl Host {
             let id = run.take_upscale();
             if id != 0 {
                 crate::streamline::submitted(id);
+                crate::fsr_fg::submitted(id);
             }
             let id = run.take_hudless();
             if id != 0 {
@@ -10587,6 +10590,11 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // A rendered frame waiting for its time (FidelityFX frame
+        // generation) is shown before the swap chain is used again.
+        if crate::fsr_fg::wanted() {
+            fsr_fg_present::flush_paced();
+        }
         if compose_in.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -10649,6 +10657,39 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        // FidelityFX frame generation (`VICTORY_FSR_FG`): the picture
+        // between the last frame and this one, composed and shown first;
+        // this frame's own `Present` below is then paced.
+        let paced = if crate::fsr_fg::wanted() {
+            let wanted = crate::capture::wanted(frame);
+            #[cfg(feature = "diagnostics")]
+            let read_now = wanted || crate::capture::listed(frame);
+            #[cfg(not(feature = "diagnostics"))]
+            let read_now = wanted;
+            let two_planes = compose_in.is_some_and(|c| c.0.is_some());
+            self.fsr_fg_first(
+                p,
+                &fsr_fg_present::Frame {
+                    texture,
+                    state,
+                    compose_in,
+                    hdr: hdr.then(|| crate::hdr::Compose {
+                        base: base_space,
+                        over: over_space,
+                        over_on: two_planes,
+                        paper_nits: crate::hdr::paper_white_nits(),
+                    }),
+                    base_space,
+                    width,
+                    height,
+                    format,
+                    two_planes,
+                    read_now,
+                },
+            )
+        } else {
+            None
+        };
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -10878,7 +10919,12 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            match paced {
+                Some(paced) => fsr_fg_present::present_paced(&p.swap_chain, paced),
+                None => {
+                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                }
+            }
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
@@ -10897,6 +10943,7 @@ impl Host {
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
+        fsr_fg_present::flush_paced();
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

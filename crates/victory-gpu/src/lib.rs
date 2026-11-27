@@ -40,6 +40,9 @@ mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
+/// AMD FidelityFX frame generation on our present (`VICTORY_FSR_FG`).
+#[cfg(windows)]
+pub mod fsr_fg;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]

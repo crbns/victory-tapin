@@ -10,6 +10,11 @@
 //! motion vectors are noted for the present. Without either switch, or
 //! without Streamline, the imports are bound as before.
 //!
+//! With AMD FidelityFX frame generation (`VICTORY_FSR_FG`,
+//! `victory_gpu::fsr_fg`; no Streamline needed) the imports go through ours
+//! too: each upscale dispatch hands its depth and motion vectors to it and
+//! the title's own upscaling runs (or DLSS's, with `VICTORY_DLSS=1`).
+//!
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
 //!
@@ -140,7 +145,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || victory_gpu::fsr_fg::wanted()) {
             return found;
         }
         match (&found, symbol) {
@@ -246,6 +251,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     }
     // SAFETY: the context was made.
     let handle = unsafe { *context } as usize;
+    victory_gpu::fsr_fg::upscaler_made(asked.flags, asked.max_render);
     let created = Created { flags: asked.flags, max_render: asked.max_render, max_output: asked.max_output, clamped };
     tracing::info!(
         context = format_args!("{handle:#x}"),
@@ -312,10 +318,18 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: an upscaling, by its type.
     let d = unsafe { desc.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
+    // FidelityFX frame generation: depth and motion vectors copied here for
+    // the present (whoever upscales).
+    if victory_gpu::fsr_fg::wanted() {
+        victory_gpu::fsr_fg::upscale(&fsr_fg_inputs(&d));
+    }
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
         Taken::Noted => own(),
+        // FidelityFX frame generation alone: no Streamline, the title's own
+        // upscaling as without the switch.
+        Taken::No(_) if !streamline::serving() => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
             // output size asked would read past its tables: no upscaling
@@ -364,6 +378,28 @@ fn first_dispatch(d: &DispatchUpscale, created: &Created) {
         resources = ?d.resources.iter().map(|r| (r.resource as usize != 0, r.description[1], r.description[2], r.description[3], r.state)).collect::<Vec<_>>(),
         "FidelityFX: the title's first upscale dispatch (resources: present, format, width, height, state)"
     );
+}
+
+/// What FidelityFX frame generation takes of an upscaling.
+fn fsr_fg_inputs(d: &DispatchUpscale) -> victory_gpu::fsr_fg::Inputs {
+    let input = |i: usize| victory_gpu::fsr_fg::Input {
+        resource: d.resources[i].resource.cast::<Object>().cast_const(),
+        description: d.resources[i].description,
+    };
+    victory_gpu::fsr_fg::Inputs {
+        list: d.list.cast::<Object>().cast_const(),
+        depth: input(streamline::DEPTH),
+        motion: input(streamline::MOTION),
+        jitter: d.jitter,
+        motion_scale: d.motion_scale,
+        render: d.render_size,
+        frame_ms: d.frame_time_delta,
+        reset: d.reset != 0,
+        near: d.camera_near,
+        far: d.camera_far,
+        fov: d.camera_fov_angle_vertical,
+        meters: d.view_space_to_meters_factor,
+    }
 }
 
 /// An upscaling in `victory_gpu::streamline`'s terms. The output size is the
