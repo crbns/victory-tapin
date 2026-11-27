@@ -4102,6 +4102,7 @@ fn late_line(frames: f64) {
     }
     card_steps::log(frames);
     crate::port::log(frames);
+    crate::dma::line(frames);
     mirror::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4734,11 +4735,16 @@ impl Host {
         let mut dirty = crate::shadow::card_dirty(sent_as);
         lean::card_part(lean::CardPart::Dirty, began);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && !crate::dma::waiting() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
+        let Some(work) = work.as_mut() else {
+            // (No list to copy in: what the card was to copy is copied on
+            // the CPU, and goes nowhere, as the changed offsets.)
+            crate::dma::fall_back_all();
+            return None;
+        };
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -4752,6 +4758,16 @@ impl Host {
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
                 }
+                // Compared from now on (`crate::dma`): what the card copied
+                // into the card side goes into the CPU side, and up with
+                // this send.
+                let back = if crate::dma::on() { shadow.dma_resync(false) } else { Vec::new() };
+                if !back.is_empty()
+                    && let Some((_, ranges)) = dirty.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow))
+                {
+                    shadow.dma_note_sent(sent_as, &back);
+                    *ranges = crate::shadow::joined_ranges([std::mem::take(ranges), back].concat());
+                }
             }
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -4762,6 +4778,10 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         lean::card_part(lean::CardPart::Take, began);
         taking.end();
+        // The runs the card copies out of title memory itself
+        // (`crate::dma`), behind what the CPU sides send: they read title
+        // memory later than the CPU did.
+        let dma = crate::dma::take();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -4880,11 +4900,40 @@ impl Host {
             }
             used.push((false, sync));
         }
+        // A list of its own, so that the card sides are in the common state
+        // at its start whatever the list before left them in.
+        let dma_copies: Vec<Arc<crate::shadow::Shadow>> = dma.iter().map(|t| t.copy.clone()).collect();
+        if !dma.is_empty() {
+            let Some(copies) = work.sync.pop().or_else(|| self.make_prelude()) else {
+                fail(format_args!("no host list for the card's copies out of title memory"));
+            };
+            let (allocator, list) = &copies;
+            // SAFETY: as the list above's; the runs hold their card sides
+            // and regions, and `dma_copies` (in the plan) and the regions
+            // in the air keep them until the submission has run.
+            let recorded = unsafe {
+                (|| -> windows::core::Result<()> {
+                    allocator.Reset()?;
+                    list.Reset(allocator, None)?;
+                    let metered = cardmeter::begin(list, cardmeter::Lane::Direct);
+                    crate::dma::record(list, &dma);
+                    cardmeter::end(list, metered, cardmeter::Kind::Dma);
+                    list.Close()?;
+                    send_thread::wait_idle();
+                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::dma::sent(&self.queue, dma)
+                })()
+            };
+            if let Err(e) = recorded {
+                fail(format_args!("the card's copies out of title memory could not be sent ({e})"));
+            }
+            used.push((false, copies));
+        }
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().map(|(shadow, _)| shadow).chain(dma_copies).collect(),
             lists: used,
             sent_as,
             looks,
@@ -8162,6 +8211,8 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
+                    // Not under a copy the card still makes of these bytes.
+                    crate::dma::before_title_write(dst, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);

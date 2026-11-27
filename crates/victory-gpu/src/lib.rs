@@ -60,6 +60,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod dma;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod land;

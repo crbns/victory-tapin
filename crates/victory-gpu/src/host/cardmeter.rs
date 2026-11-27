@@ -79,9 +79,12 @@ pub(crate) enum Kind {
     /// Inside the title's list: the DLSS upscaling recorded in place of the
     /// title's own (`crate::streamline`).
     Dlss,
+    /// The card's copies out of title memory into copies in its memory
+    /// (`crate::dma`), a list of ours behind the refresh's.
+    Dma,
 }
 
-const KINDS: usize = 18;
+const KINDS: usize = 19;
 
 const ALL: [Kind; KINDS] = [
     Kind::TitleGraphics,
@@ -102,6 +105,7 @@ const ALL: [Kind; KINDS] = [
     Kind::CopyRelay,
     Kind::CopyUploads,
     Kind::Dlss,
+    Kind::Dma,
 ];
 
 impl Kind {
@@ -144,6 +148,7 @@ impl Kind {
             Kind::CopyRelay => "card_copyq_relay_ms",
             Kind::CopyUploads => "card_copyq_uploads_ms",
             Kind::Dlss => "card_in_dlss_ms",
+            Kind::Dma => "card_dma_refresh_ms",
         }
     }
 }
@@ -575,7 +580,7 @@ pub(super) fn log(taken: &Taken) {
     tracing::info!(
         "card time per frame by kind (VICTORY_CARD_METER, the second before, {:.0} frames of {:.1} ms): title graphics {:.1} ms, \
          title compute {:.1}, title copy {:.2} (in the title's lists, of ours: texture uploads {:.2}, argument clamps {:.2}, \
-         depth twins {:.2}, light stand-ins {:.2}, DLSS {:.2}); ours {:.1}: refresh+hash {:.2}, compare {:.2}, preludes {:.2}, card steps \
+         depth twins {:.2}, light stand-ins {:.2}, DLSS {:.2}); ours {:.1}: refresh+hash {:.2}, DMA refresh {:.2}, compare {:.2}, preludes {:.2}, card steps \
          {:.2}, fetches {:.2}, relay fetches {:.2}, present {:.2}, other {:.2}; direct queue: lists {:.1} ms, busy {:.1} of the \
          frame's {:.1} ({:.0}%); {copy}; {} stamps not written",
         taken.frames,
@@ -590,6 +595,7 @@ pub(super) fn log(taken: &Taken) {
         ms(Kind::Dlss),
         ours,
         ms(Kind::Refresh),
+        ms(Kind::Dma),
         ms(Kind::Compare),
         ms(Kind::Prelude),
         ms(Kind::Steps),

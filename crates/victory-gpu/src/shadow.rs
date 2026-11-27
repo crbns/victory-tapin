@@ -105,6 +105,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `crate::dma`: what the card copied into the card side out of
+    /// title memory, and whether it may.
+    dma: crate::dma::Side,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -955,6 +958,11 @@ mod overlapping_tests {
 }
 
 /// Ranges in order, those that overlap or touch as one.
+/// [`joined`], for `crate::host`.
+pub(crate) fn joined_ranges(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    joined(ranges)
+}
+
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
@@ -3671,6 +3679,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            dma: Default::default(),
         }
     }
 
@@ -3762,6 +3771,11 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
             return;
+        }
+        // What the card copied into the card side goes into the CPU side
+        // first: it is the reference of what shaders write from now on.
+        if crate::dma::on() {
+            self.dma_resync(true);
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -4679,7 +4693,10 @@ impl Shadow {
                 REFRESH_SPLIT[if known { 3 } else { 2 }].fetch_add((b - a) as u64, Ordering::Relaxed);
             }
         }
-        let bytes = self.take_all(runs);
+        // With `crate::dma`: the runs the card copies itself are not copied
+        // here (they count as copied all the same).
+        let (runs, moved) = if crate::dma::on() { self.dma_runs(runs) } else { (runs, 0) };
+        let bytes = self.take_all(runs) + moved;
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -4890,6 +4907,131 @@ impl Shadow {
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
+        // The CPU side is compared with title memory from now on.
+        if crate::dma::on() {
+            self.dma_resync(true);
+        }
+    }
+
+    /// With `crate::dma`, of [`Shadow::copy_stale`]'s runs (title memory,
+    /// from, to, known): those the card is to copy into the card side
+    /// itself are queued, and the rest given back for the CPU, with the
+    /// bytes queued. Only for a copy in the card's memory that is never
+    /// compared: no shader writes declared, no "before" twin, no words
+    /// compared on the way up (its CPU side is then read for nothing but the
+    /// CPU's own sends, which never cover what the card copied after them:
+    /// the card's list runs behind theirs).
+    fn dma_runs(&self, runs: Vec<(usize, usize, bool)>) -> (Vec<(usize, usize, bool)>, usize) {
+        use crate::dma::Why;
+        if runs.is_empty() {
+            return (runs, 0);
+        }
+        let all = |runs: &[(usize, usize, bool)]| runs.iter().map(|r| r.1 - r.0).sum::<usize>();
+        let Some(card) = self.card.as_ref().filter(|_| !self.mapped) else {
+            crate::dma::refused(Why::PcMemory, all(&runs));
+            return (runs, 0);
+        };
+        if self.changes_only.load(Ordering::Relaxed) || send_changed() {
+            crate::dma::refused(Why::Changes, all(&runs));
+            return (runs, 0);
+        }
+        // (Under the lock that `dma_resync` takes: either these runs are
+        // queued before it, and it takes them back, or it came first and
+        // they are refused.)
+        let mut stale = self.dma.stale.lock().unwrap_or_else(|e| e.into_inner());
+        let compared = self.dma.off.load(Ordering::Acquire)
+            || self.written()
+            || card.before.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let Some(me) = card.me.get().filter(|_| !compared) else {
+            drop(stale);
+            crate::dma::refused(Why::Written, all(&runs));
+            return (runs, 0);
+        };
+        let start = self.start as usize;
+        let (mut left, mut moved) = (Vec::with_capacity(runs.len()), 0);
+        for (from, to, known) in runs {
+            match crate::dma::queue(me, self.id, start, from, to) {
+                Ok(()) => {
+                    moved += to - from;
+                    stale.push((from - start, to - start));
+                    self.changed(from - start, to - start);
+                }
+                Err(why) => {
+                    crate::dma::refused(why, to - from);
+                    left.push((from, to, known));
+                }
+            }
+        }
+        if moved > 0 {
+            *stale = joined(std::mem::take(&mut *stale));
+            self.dma.any.store(true, Ordering::Release);
+        }
+        (left, moved)
+    }
+
+    /// With `crate::dma`: the copy is refreshed on the CPU from now on, and
+    /// what the card copied into its card side (runs queued and not recorded
+    /// yet included, which are dropped) is copied into its CPU side now,
+    /// from title memory, but where shaders may be writing. If `send`, those
+    /// offsets go up to the card side before the next submission, as any
+    /// the CPU side changed; else they are given to the caller to send
+    /// (`Host::card_before`, which has taken the changed offsets already).
+    /// The card side then holds what the CPU side holds again.
+    pub(crate) fn dma_resync(&self, send: bool) -> Vec<(usize, usize)> {
+        if self.dma.off.load(Ordering::Acquire) && !self.dma.any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut stale = self.dma.stale.lock().unwrap_or_else(|e| e.into_inner());
+        self.dma.off.store(true, Ordering::Release);
+        self.dma.any.store(false, Ordering::Release);
+        crate::dma::cut(self.id);
+        let ranges = joined(std::mem::take(&mut *stale));
+        drop(stale);
+        if ranges.is_empty() || self.card.is_none() {
+            return Vec::new();
+        }
+        let busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|&(a, e)| self.inside(a, e - a))
+            .collect();
+        let start = self.start as usize;
+        let mut out = Vec::new();
+        for (from, to) in ranges {
+            for (a, b) in outside(from, to.min(self.len as usize), busy.clone()) {
+                // SAFETY: inside the copy's CPU side (offsets of the copy);
+                // no shader's range holds them, and only the submitting
+                // thread writes them now.
+                crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
+                out.push((a, b));
+            }
+        }
+        crate::dma::resynced(out.iter().map(|r| (r.1 - r.0) as u64).sum());
+        if send {
+            self.card_changed_runs(out.iter().copied());
+        }
+        out
+    }
+
+    /// With `crate::dma`: title memory `[from, to)`, queued for the card to
+    /// copy, is copied on the CPU instead (a CPU write of ours to it is
+    /// coming), and goes up as any refresh's.
+    pub(crate) fn dma_taken_back(&self, from: usize, to: usize) {
+        self.copy(from, to);
+    }
+
+    /// With the relay: `ranges` (offsets) go up with send `sent_as`, as if
+    /// [`card_dirty`] had taken them.
+    pub(crate) fn dma_note_sent(&self, sent_as: u64, ranges: &[(usize, usize)]) {
+        if let Some(card) = &self.card
+            && relay()
+            && !ranges.is_empty()
+        {
+            card.sent.lock().unwrap_or_else(|e| e.into_inner()).note_joined(sent_as, joined(ranges.to_vec()));
+        }
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
@@ -6562,4 +6704,64 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// `crate::dma`'s side of a copy, without a host: what the card copied goes
+/// into the CPU side when the copy begins to be compared, and runs of such a
+/// copy, or of one the card may not copy, stay with the CPU.
+#[cfg(test)]
+mod dma_tests {
+    use super::*;
+
+    #[test]
+    fn what_the_card_copied_is_taken_into_the_cpu_side_once_and_then_the_cpu_refreshes() {
+        const LEN: usize = 4 * PAGE;
+        let mut title = vec![0u8; LEN];
+        let mut side = vec![0u8; LEN];
+        for (i, b) in title.iter_mut().enumerate() {
+            *b = (i * 7 + 1) as u8;
+        }
+        let at = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked(at, side.as_mut_ptr(), LEN as u64, true);
+        // The card copied two runs; the CPU side never saw them.
+        {
+            let mut stale = shadow.dma.stale.lock().unwrap();
+            stale.extend([(PAGE, 2 * PAGE), (3 * PAGE + 16, 3 * PAGE + 80)]);
+            shadow.dma.any.store(true, Ordering::Release);
+        }
+        title[PAGE + 5] = 0xee;
+        let back = shadow.dma_resync(false);
+        assert_eq!(back, [(PAGE, 2 * PAGE), (3 * PAGE + 16, 3 * PAGE + 80)]);
+        assert!(side[PAGE..2 * PAGE] == title[PAGE..2 * PAGE]);
+        assert!(side[3 * PAGE + 16..3 * PAGE + 80] == title[3 * PAGE + 16..3 * PAGE + 80]);
+        assert!(side[..PAGE].iter().all(|&b| b == 0), "only what the card copied");
+        assert!(shadow.dma.off.load(Ordering::Acquire));
+        assert!(shadow.dma_resync(false).is_empty(), "once");
+        // From now on every run is the CPU's.
+        let runs = vec![(at as usize, at as usize + PAGE, false)];
+        let (left, moved) = shadow.dma_runs(runs.clone());
+        assert_eq!((left, moved), (runs, 0));
+        // Of a copy with no card side, too.
+        let mut other = vec![0u8; LEN];
+        let plain = Shadow::unbacked(at, other.as_mut_ptr(), LEN as u64, false);
+        let runs = vec![(at as usize, at as usize + 2 * PAGE, true)];
+        assert_eq!(plain.dma_runs(runs.clone()), (runs, 0));
+    }
+
+    /// A copy the card may copy for: a run under the least is the CPU's, and
+    /// so is one with no host to open title memory on (here).
+    #[test]
+    fn short_runs_and_runs_without_a_host_stay_with_the_cpu() {
+        const LEN: usize = 2 * PAGE;
+        let title = vec![3u8; LEN];
+        let mut side = vec![0u8; LEN];
+        let at = title.as_ptr() as usize;
+        let shadow = Shadow::unbacked(at as u64, side.as_mut_ptr(), LEN as u64, true);
+        let _ = shadow.card.as_ref().unwrap().me.set(Arc::downgrade(&shadow));
+        let runs = vec![(at, at + 8, false), (at + PAGE, at + 2 * PAGE, true)];
+        let (left, moved) = shadow.dma_runs(runs.clone());
+        assert_eq!((left, moved), (runs, 0));
+        assert!(shadow.dma.stale.lock().unwrap().is_empty());
+        assert!(!crate::dma::waiting());
+    }
 }

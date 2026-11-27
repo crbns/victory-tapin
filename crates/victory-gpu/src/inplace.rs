@@ -311,12 +311,42 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
+    {
+        let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
+        // A handle's number given out again: the view was of the section that
+        // had it before (it stays mapped: someone may be writing through it).
+        v.whole.retain(|w| w.0 != section);
+        v.sections.push((section, bytes, committed));
+    }
+    // (The regions DMA refreshes read were of the section that had it.)
+    crate::dma::section_gone(section);
+}
+
+/// The bytes of `section`, if the runtime told of it.
+pub(crate) fn section_bytes(section: usize) -> Option<u64> {
+    views().sections.iter().find(|s| s.0 == section).map(|s| s.1)
+}
+
+/// A view of ours of `bytes` of `section` from `offset` on (a multiple of 64
+/// KiB), mapped while no word of the section's end can come (its handle is
+/// open then); `None` if the section is not known, too short, or the host
+/// refused. The caller unmaps it.
+pub(crate) fn map_section(section: usize, offset: u64, bytes: usize) -> Option<usize> {
+    let v = views();
+    let &(_, size, _) = v.sections.iter().find(|s| s.0 == section)?;
+    let end = offset.checked_add(bytes as u64)?;
+    if end > size || !offset.is_multiple_of(K64 as u64) {
+        return None;
+    }
+    // A view the title sees shows some of it: the section is alive and its
+    // handle open (a section let go keeps its entry in `sections`).
+    v.pages.range((section, offset)..(section, end)).next()?;
+    // SAFETY: a section the runtime made and has not let go (it says so
+    // under the lock held here before it closes the handle); the range is
+    // inside it.
+    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes) }.Value as usize;
+    (view != 0).then_some(view)
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -327,6 +357,7 @@ pub fn title_memory_section_gone(section: usize) {
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
+    crate::dma::section_gone(section);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping

@@ -92,6 +92,8 @@ impl Placed {
         if !free {
             return None;
         }
+        // Not under a copy the card still makes of these bytes (`crate::dma`).
+        crate::dma::before_title_write(self.dst, self.len);
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
