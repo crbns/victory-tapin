@@ -76,6 +76,13 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_THREAD_TICKET",
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_LDS_FIRST_INIT",
+            "VICTORY_SKIP_STALLS",
+            "VICTORY_LANE_SPLIT",
+            "VICTORY_LEGACY_MUL_EXACT",
+            "VICTORY_MINMAX_EXACT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

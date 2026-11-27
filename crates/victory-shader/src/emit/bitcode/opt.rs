@@ -432,6 +432,18 @@ impl Module {
         }
     }
 
+    /// Whether `a` and `b` are one value: the same, or bitcasts of the same.
+    pub(crate) fn same_value(&self, a: V, b: V) -> bool {
+        let of = |v: V| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => x,
+                _ => v,
+            },
+            _ => v,
+        };
+        a == b || of(a) == of(b) && self.type_of(a) == self.type_of(b)
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {

@@ -2391,3 +2391,92 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
         }
     }
 }
+
+/// `VICTORY_LEGACY_MUL_EXACT=1` and `VICTORY_MINMAX_EXACT=1` write the legacy product of a
+/// value with itself, and the maximum and minimum of a value with itself or with a constant
+/// that is not a zero, in fewer operations; on the card (and WARP) they give the bits the
+/// spelled-out forms give, zeros' signs, denormals and underflows included. The others
+/// (two unknown values; a legacy product with a constant, which the optimizer folds
+/// already; a maximum with zero) are written as before.
+#[test]
+fn exact_shortcuts_give_the_bits_of_the_spelled_out_forms() {
+    const HALF: u16 = 240;
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    const MINUS_FOUR: u16 = 247;
+    const ZERO: u16 = 128;
+    let (a, b) = (vgpr(1), vgpr(2));
+    // (name, body, whether the shortcut applies)
+    let bodies: [(&str, [u32; 2], bool); 14] = [
+        ("mul_legacy", vop3(0x107, 0, a, b, 0), false),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0), true),
+        ("mul_legacy by -1", vop3(0x107, 0, a, MINUS_ONE, 0), false),
+        ("mul_legacy 0.5 by", vop3(0x107, 0, HALF, a, 0), false),
+        ("mul_legacy by -4", vop3(0x107, 0, a, MINUS_FOUR, 0), false),
+        ("mul_legacy by 0", vop3(0x107, 0, a, ZERO, 0), false),
+        ("max", vop3(0x110, 0, a, b, 0), false),
+        ("max of itself", vop3(0x110, 0, a, a, 0), true),
+        ("max with 1", vop3(0x110, 0, a, ONE, 0), true),
+        ("max -1 with", vop3(0x110, 0, MINUS_ONE, a, 0), true),
+        ("max with 0", vop3(0x110, 0, a, ZERO, 0), false),
+        ("min", vop3(0x10F, 0, a, b, 0), false),
+        ("min of itself", vop3(0x10F, 0, a, a, 0), true),
+        ("min with 0.5", vop3(0x10F, 0, a, HALF, 0), true),
+    ];
+    let numbers = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.3,
+        -2.5e-7,
+        1e-30,
+        -1e-30,
+        1e-20,
+        -3e-39,              // a denormal
+        f32::from_bits(1),   // the least denormal
+        f32::from_bits(0x8000_0001),
+        3e38,
+        -3e38,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for x in numbers {
+        for y in numbers {
+            cases.push([x.to_bits(), y.to_bits(), 0, 0]);
+        }
+    }
+    for (name, body, shortcut) in bodies {
+        let mut written = Vec::new();
+        let mut got: Vec<Vec<(String, u32)>> = Vec::new();
+        for on in [false, true] {
+            lower::TEST_EXACT_SHORTCUTS.set(Some(on));
+            let shader = build_valu_cs(&body);
+            lower::TEST_EXACT_SHORTCUTS.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false), ("WARP", true)], |label, _, _, r| {
+                all.push((label.to_string(), r))
+            });
+            got.push(all);
+        }
+        if shortcut {
+            assert_ne!(written[0], written[1], "{name}: the shortcut was not taken");
+        } else {
+            assert_eq!(written[0], written[1], "{name}: written otherwise");
+        }
+        assert_eq!(got[0].len(), got[1].len());
+        for (k, ((device, was), (_, is))) in got[0].iter().zip(&got[1]).enumerate() {
+            let case = cases[k % cases.len()];
+            let (x, y) = (f32::from_bits(*was), f32::from_bits(*is));
+            let same = was == is || x.is_nan() && y.is_nan();
+            assert!(
+                same,
+                "{name} on {device} of {:?}: {x} ({was:#x}), with the shortcut {y} ({is:#x})",
+                [f32::from_bits(case[0]), f32::from_bits(case[1])]
+            );
+        }
+    }
+}

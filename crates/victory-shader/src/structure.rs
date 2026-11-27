@@ -437,6 +437,15 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// Those of [`Self::wide`] that each host wave decides for itself, from its own lanes
+    /// ([`structure_wide_host`]): the branches that close or leave a loop. Two host waves of
+    /// one console wave may then go different ways, so their blocks are not ones every lane
+    /// of the console wave runs.
+    pub host_wide: HashSet<usize>,
+    /// Scalar mask SCC branches emitted wave-wide. Their edges give no facts
+    /// about a lane's own bit. Kept apart from supplied `wide` branches so
+    /// the lowerer's existing convergence checks for exchanges stay conservative.
+    pub wave_scc: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -455,6 +464,33 @@ impl Structured {
     }
 }
 
+thread_local! {
+    /// Set by [`with_per_lane`]: no branch is taken wave-wide of its own accord.
+    static PER_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the branches on a mask operation's SCC split per lane, each lane by its own
+/// bit ([`Structured::wave_scc`] left empty), as before #66: inexact where an arm runs lanes
+/// whose own bit went the other way, but a program whose wave-wide form does not translate
+/// is drawn instead of dropped (`emit::emit`).
+pub fn with_per_lane<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PER_LANE.set(self.0);
+        }
+    }
+    let _restore = Restore(PER_LANE.replace(true));
+    f()
+}
+
+/// Whether the branches on a mask operation's SCC are split per lane, each lane by its own
+/// bit: inside [`with_per_lane`], or always with `VICTORY_LANE_SPLIT=all` (the translation
+/// as it was before the wave-wide SCC branches of DoubleGhosty/cool_fox #66 were ported).
+pub fn per_lane() -> bool {
+    PER_LANE.get() || std::env::var_os("VICTORY_LANE_SPLIT").is_some_and(|v| v == "all")
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
@@ -469,8 +505,22 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_wide_host(program, wide, &HashSet::new())
+}
+
+/// [`structure_wide`], with the branches of `host` taken together too, but by each host wave
+/// on its own ([`Structured::host_wide`]). For the branches that close or leave a loop a lane
+/// would otherwise leave when its own bit says so: a host whose lanes do not come together
+/// again behind such a loop (NVIDIA: lanes that left early run on in a wave of their own)
+/// would give the cross-lane code behind it a part of the wave.
+pub fn structure_wide_host(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
-    l.wide = wide.clone();
+    l.wide = wide.union(host).copied().collect();
+    l.host = host.difference(wide).copied().collect();
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -532,6 +582,10 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    /// See [`Structured::host_wide`].
+    host: HashSet<usize>,
+    /// See [`Structured::wave_scc`].
+    wave_scc: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -615,6 +669,8 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            host: HashSet::new(),
+            wave_scc: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
         })
@@ -627,6 +683,7 @@ impl<'a> Lanes<'a> {
         self.seen.clear();
         self.scc_lane.clear();
         self.scc_every.clear();
+        self.wave_scc.clear();
         self.wave_any.fill(None);
         self.joins.clear();
         self.phi_joins.clear();
@@ -687,6 +744,16 @@ impl<'a> Lanes<'a> {
             {
                 self.when[b] = Some(self.branch(last));
                 self.wave_any[b] = self.wave_kind(last);
+                if !per_lane()
+                    && matches!(last.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                    && let Some(scc) = last.read(Reg::Scc)
+                    && self.scc_lane.contains_key(&scc)
+                    && !self.scc_every.contains(&scc)
+                    && let Some(&(writer, index)) = self.defs.get(&scc)
+                    && p.blocks[writer].insts[index].write(Reg::S(EXEC)).is_none()
+                {
+                    self.wave_scc.insert(b);
+                }
             }
         }
         execs
@@ -694,7 +761,7 @@ impl<'a> Lanes<'a> {
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
-        if self.wide.contains(&q) {
+        if self.wide.contains(&q) || self.wave_scc.contains(&q) {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
@@ -860,6 +927,8 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
+            host_wide: self.host,
+            wave_scc: self.wave_scc,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
