@@ -30,6 +30,8 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
+pub mod ccx;
+#[cfg(windows)]
 mod cores;
 pub mod descriptor;
 pub mod device;

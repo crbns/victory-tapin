@@ -616,6 +616,8 @@ fn execute_tagged(this: This, count: u32, lists: *const This, token: u64) {
     #[cfg(windows)]
     if !this.is_null() && queue(this).kind == DIRECT {
         crate::streamline::title_submits(token);
+        // `VICTORY_CCX_PLACE`: this thread is placed beside the chain.
+        crate::ccx::title_submits();
     }
     #[cfg(not(windows))]
     let _ = token;

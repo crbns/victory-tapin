@@ -2048,6 +2048,137 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+
+    /// How many kept things are of `size` bytes.
+    fn count(&self, size: u64) -> usize {
+        self.kept.iter().filter(|(_, s)| *s == size).count()
+    }
+
+    /// [`Spare::give`] that makes room ([`scratch_evict`]): up to
+    /// `floor.1` things of `floor.0` bytes are kept apart from `most` and
+    /// never let go for room; past `most`, the oldest kept things of other
+    /// sizes go (those of sizes not in `common` first) until `thing` fits.
+    /// `Ok`: kept, with what went for it; `Err`: it comes back, nothing
+    /// changes (only things of its own size could go, which gains nothing).
+    fn give_making_room(
+        &mut self,
+        thing: T,
+        size: u64,
+        most: u64,
+        floor: (u64, usize),
+        common: [u64; 2],
+    ) -> Result<Vec<(T, u64)>, T> {
+        let (floor_size, floor_n) = floor;
+        let of_floor = self.count(floor_size);
+        let floored = of_floor.min(floor_n);
+        if size == floor_size && of_floor < floor_n {
+            self.bytes += size;
+            self.kept.push((thing, size));
+            return Ok(Vec::new());
+        }
+        let counted = self.bytes - floored as u64 * floor_size;
+        let over = (counted + size).saturating_sub(most);
+        let mut picked = Vec::new();
+        let mut freed = 0;
+        // Of the floor's size, only those past the floor may go.
+        let mut floor_free = of_floor - floored;
+        for odd in [true, false] {
+            for (i, (_, s)) in self.kept.iter().enumerate() {
+                if freed >= over {
+                    break;
+                }
+                if *s == size || common.contains(s) == odd {
+                    continue;
+                }
+                if *s == floor_size {
+                    if floor_free == 0 {
+                        continue;
+                    }
+                    floor_free -= 1;
+                }
+                picked.push(i);
+                freed += *s;
+            }
+        }
+        if freed < over {
+            return Err(thing);
+        }
+        picked.sort_unstable();
+        let mut gone = Vec::with_capacity(picked.len());
+        for i in picked.into_iter().rev() {
+            let (old, s) = self.kept.remove(i);
+            self.bytes -= s;
+            gone.push((old, s));
+        }
+        self.bytes += size;
+        self.kept.push((thing, size));
+        Ok(gone)
+    }
+}
+
+/// Whether a full pool of spare scratch chunks makes room for one given
+/// back (`VICTORY_SCRATCH_EVICT=1`; off: it is freed, as before). The pool
+/// is matched by exact size and capped at [`SPARE_MOST`] on a PC of 32 GiB
+/// or less; once full of chunks of sizes no list asks for now (4 MiB ones
+/// from a burst, a movie's planes) every list's first chunk was made anew
+/// and freed again: about 1,100 `MakeResident` calls a second for the
+/// first 5-14 minutes of runs D and F (2026-11-27), each ended by the first
+/// trim under host memory pressure (`trim_spare_chunks`), after which they
+/// did not come back (D's pressure cleared 23 s later). With it the oldest
+/// chunks of other sizes go instead, odd sizes first, and [`FIRST_FLOOR`]
+/// first chunks are always kept.
+fn scratch_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_EVICT").is_some_and(|v| v == "1"))
+}
+
+/// First chunks ([`SCRATCH_FIRST`]) kept apart from the cap with
+/// [`scratch_evict`]: 8 MiB.
+const FIRST_FLOOR: usize = 32;
+
+/// Scratch chunks since the start, by size ([`SCRATCH_FIRST`],
+/// [`SCRATCH_CHUNK`], others: movie planes): made, taken from the spare
+/// ones, let go to make room for another ([`scratch_evict`]), freed when
+/// given back to a full pool, and freed by a trim under host memory
+/// pressure.
+pub(crate) static SCRATCH_COUNTS: [[std::sync::atomic::AtomicU64; 5]; 3] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 3];
+
+fn scratch_class(size: u64) -> usize {
+    match size {
+        SCRATCH_FIRST => 0,
+        SCRATCH_CHUNK => 1,
+        _ => 2,
+    }
+}
+
+fn scratch_count(size: u64, what: usize, n: u64) {
+    SCRATCH_COUNTS[scratch_class(size)][what].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The per-second line about list scratch chunks: [`SCRATCH_COUNTS`] and
+/// what the spare pool holds.
+fn scratch_line() {
+    let [first, chunk, other] =
+        SCRATCH_COUNTS.each_ref().map(|c| c.each_ref().map(|n| n.load(Ordering::Relaxed)));
+    let (held, bytes) = {
+        let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = [0usize; 3];
+        for (_, s) in &spare.kept {
+            held[scratch_class(*s)] += 1;
+        }
+        (held, spare.bytes)
+    };
+    tracing::info!(
+        "list scratch chunks, since the start (made, reused, let go for room, freed at a full pool, trimmed): \
+         256 KiB {first:?}, 4 MiB {chunk:?}, other sizes {other:?}; spare now {} of 256 KiB, {} of 4 MiB, {} others, \
+         {} MiB (VICTORY_SCRATCH_EVICT=1 makes room: {})",
+        held[0],
+        held[1],
+        held[2],
+        bytes >> 20,
+        if scratch_evict() { "on" } else { "off" }
+    );
 }
 
 /// Scratch chunks no list holds.
@@ -2061,10 +2192,12 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
+        scratch_count(size, 1, 1);
         return Some(chunk);
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
+    scratch_count(size, 0, 1);
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
@@ -2090,7 +2223,26 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 } else {
                     SPARE_MOST
                 };
-                spare.give(chunk, size, limit)
+                if scratch_evict() {
+                    match spare.give_making_room(chunk, size, limit, (SCRATCH_FIRST, FIRST_FLOOR), [SCRATCH_FIRST, SCRATCH_CHUNK]) {
+                        Ok(gone) => {
+                            // Kept, and spare ones let go for it: no longer
+                            // spare, no longer alive.
+                            for (old, s) in gone {
+                                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                                ALIVE[2].fetch_sub(s, Ordering::Relaxed);
+                                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                                ALIVE[4].fetch_sub(s, Ordering::Relaxed);
+                                scratch_count(s, 2, 1);
+                                freed.push(old);
+                            }
+                            None
+                        }
+                        Err(chunk) => Some(chunk),
+                    }
+                } else {
+                    spare.give(chunk, size, limit)
+                }
             } else {
                 Some(chunk)
             };
@@ -2102,6 +2254,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 Some(chunk) => {
                     ALIVE[1].fetch_sub(1, Ordering::Relaxed);
                     ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                    if scratch_pool() {
+                        scratch_count(size, 3, 1);
+                    }
                     freed.push(chunk);
                 }
             }
@@ -2123,6 +2278,9 @@ fn trim_spare_chunks() {
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    for (_, s) in &freed {
+        scratch_count(*s, 4, 1);
+    }
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
@@ -9998,16 +10156,27 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
-                if let Some([budget, used, blocks, buffers, targets, line]) =
+                if let Some([budget, used, blocks, buffers, targets, line, ceiling]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
+                    // (In MB here; `room` weighs bytes.)
+                    let capped = ceiling > 0 && used >= ceiling;
+                    let ceiling = if ceiling > 0 {
+                        format!(
+                            "; ceiling {ceiling} MB of real use (VICTORY_CARD_CEILING_PCT={}): {}",
+                            crate::resource::ceiling_percent().unwrap_or(0),
+                            if capped { "over it" } else { "under it" }
+                        )
+                    } else {
+                        String::new()
+                    };
                     tracing::info!(
                         "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
                          card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
-                         {line} MB ({:.1} % of a budget of {budget} MB): {}",
+                         {line} MB ({:.1} % of a budget of {budget} MB){ceiling}: {}",
                         line as f64 * 100.0 / budget.max(1) as f64,
-                        if weighed < line { "room" } else { "no room, new textures wait" }
+                        if weighed < line && !capped { "room" } else { "no room, new textures wait" }
                     );
                 }
                 let [looks, mapped, same, staged, all, made, views] =
@@ -10216,6 +10385,7 @@ impl Meter {
                     per_frame(12)
                 );
             }
+            scratch_line();
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
@@ -11388,6 +11558,104 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+
+    const FIRST: u64 = 1;
+    const CHUNK: u64 = 16;
+    const COMMON: [u64; 2] = [FIRST, CHUNK];
+
+    /// A pool full of big chunks makes room for a first chunk by letting
+    /// the oldest big one go (the churn of runs D and F: it was refused).
+    #[test]
+    fn a_full_pool_lets_the_oldest_of_another_size_go() {
+        let mut spare: Spare<u32> = Spare::new();
+        for i in 0..4 {
+            assert_eq!(spare.give_making_room(i, CHUNK, 64, (FIRST, 0), COMMON).ok(), Some(vec![]));
+        }
+        assert_eq!(spare.bytes, 64);
+        // Full: the oldest big chunk (0) goes for a first chunk.
+        assert_eq!(spare.give_making_room(10, FIRST, 64, (FIRST, 0), COMMON).ok(), Some(vec![(0, CHUNK)]));
+        assert_eq!(spare.bytes, 49);
+        // 15 more first chunks fit in the room it left.
+        for i in 11..26 {
+            assert_eq!(spare.give_making_room(i, FIRST, 64, (FIRST, 0), COMMON).ok(), Some(vec![]));
+        }
+        assert_eq!(spare.bytes, 64);
+        // A big one given back now lets the 16 oldest first chunks go.
+        let gone = spare.give_making_room(4, CHUNK, 64, (FIRST, 0), COMMON).unwrap();
+        assert_eq!(gone.len(), 16);
+        assert!(gone.iter().all(|&(_, s)| s == FIRST));
+        assert_eq!(spare.bytes, 64);
+        assert_eq!(spare.take(FIRST), None);
+        assert_eq!(spare.take(CHUNK), Some(4));
+    }
+
+    /// Only things of its own size in the way: it comes back and nothing
+    /// changes (letting one go to keep another gains nothing).
+    #[test]
+    fn a_pool_full_of_the_same_size_refuses() {
+        let mut spare: Spare<u32> = Spare::new();
+        for i in 0..4 {
+            assert!(spare.give_making_room(i, CHUNK, 64, (FIRST, 0), COMMON).is_ok());
+        }
+        assert_eq!(spare.give_making_room(9, CHUNK, 64, (FIRST, 0), COMMON), Err(9));
+        assert_eq!(spare.bytes, 64);
+        assert_eq!(spare.kept.len(), 4);
+        // Too big for the pool even if empty: refused.
+        let mut empty: Spare<u32> = Spare::new();
+        assert_eq!(empty.give_making_room(1, 65, 64, (FIRST, 0), COMMON), Err(1));
+        // Not enough room even with all others gone: refused, nothing goes.
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give_making_room(1, 8, 64, (FIRST, 0), COMMON).is_ok());
+        assert!(spare.give_making_room(2, 48, 64, (FIRST, 0), COMMON).is_ok());
+        assert_eq!(spare.give_making_room(3, 48, 64, (FIRST, 0), COMMON), Err(3));
+        assert_eq!(spare.kept.len(), 2);
+    }
+
+    /// Odd sizes (a movie's planes) go before common ones, oldest first.
+    #[test]
+    fn odd_sizes_go_first() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give_making_room(1, CHUNK, 64, (FIRST, 0), COMMON).is_ok());
+        assert!(spare.give_making_room(2, 24, 64, (FIRST, 0), COMMON).is_ok());
+        assert!(spare.give_making_room(3, CHUNK, 64, (FIRST, 0), COMMON).is_ok());
+        assert!(spare.give_making_room(4, 8, 64, (FIRST, 0), COMMON).is_ok());
+        assert_eq!(spare.bytes, 64);
+        // 16 bytes needed: the oldest odd one goes and suffices, the
+        // older common chunk stays.
+        assert_eq!(spare.give_making_room(5, CHUNK, 64, (FIRST, 0), COMMON).ok(), Some(vec![(2, 24)]));
+        assert_eq!(spare.bytes, 56);
+        // 8 bytes needed: the other odd one, not a common chunk.
+        assert_eq!(spare.give_making_room(6, CHUNK, 64, (FIRST, 0), COMMON).ok(), Some(vec![(4, 8)]));
+        assert_eq!(spare.bytes, 64);
+        // No odd ones left: the oldest common chunk of another size.
+        assert_eq!(spare.give_making_room(7, FIRST, 64, (FIRST, 0), COMMON).ok(), Some(vec![(1, CHUNK)]));
+    }
+
+    /// Up to the floor's count of first chunks are kept apart from the
+    /// most and never go for room.
+    #[test]
+    fn first_chunks_up_to_the_floor_are_always_kept() {
+        let mut spare: Spare<u32> = Spare::new();
+        for i in 0..4 {
+            assert!(spare.give_making_room(i, CHUNK, 64, (FIRST, 2), COMMON).is_ok());
+        }
+        // Two first chunks past the most, nothing goes.
+        assert_eq!(spare.give_making_room(10, FIRST, 64, (FIRST, 2), COMMON).ok(), Some(vec![]));
+        assert_eq!(spare.give_making_room(11, FIRST, 64, (FIRST, 2), COMMON).ok(), Some(vec![]));
+        assert_eq!(spare.bytes, 66);
+        // The third makes room as any other: the oldest big chunk goes.
+        assert_eq!(spare.give_making_room(12, FIRST, 64, (FIRST, 2), COMMON).ok(), Some(vec![(0, CHUNK)]));
+        // A big one now (1 byte over, the floor's two not counted): one
+        // first chunk past the floor goes, not a big one.
+        let gone = spare.give_making_room(5, CHUNK, 64, (FIRST, 2), COMMON).unwrap();
+        assert_eq!(gone, vec![(10, FIRST)]);
+        assert_eq!(spare.count(FIRST), 2, "the floor's first chunks stay");
+        assert_eq!(spare.bytes, 2 + 4 * CHUNK);
+        // Another big one: 16 over, and no first chunk may go now.
+        let gone = spare.give_making_room(6, CHUNK, 64, (FIRST, 2), COMMON);
+        assert_eq!(gone, Err(6));
+        assert_eq!(spare.count(FIRST), 2);
     }
 }
 

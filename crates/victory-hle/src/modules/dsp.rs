@@ -65,7 +65,8 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     status: Box<Status>,
-    /// `None` for the FFT/IFFT transforms, which we do not compute.
+    /// `None` for the FFT/IFFT transforms, which we do not compute, and for
+    /// a convolution whose IR is missing or not understood: both are silent.
     convolver: Option<Convolver>,
     deinterleaved: bool,
 }
@@ -130,13 +131,69 @@ fn valid(desc: &StreamDesc) -> bool {
         (1..=2).contains(&channels)
             && matches!(frames, 0x200 | 0x400)
             && options & NOT_FOR_CONVOLUTION == 0
-            // The console's IR is complex pairs, one filter block at least.
-            && !desc.ir.is_null()
-            && desc.ir_floats >= 2 * frames
     } else {
         channels == 1 && matches!(frames, 0x200 | 0x400 | 0x800)
     };
     shape && (options & STEREO_OPTIONS == 0 || channels == 2)
+}
+
+/// Why a convolution stream plays silence instead of its impulse response.
+#[derive(Clone, Copy)]
+enum SilentIr {
+    Null,
+    Short,
+    Unusable,
+}
+
+/// Warns once per reason: a title activates many streams with the same IR.
+fn warn_silent(reason: SilentIr, desc: &StreamDesc) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    if WARNED[reason as usize].swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (ir_floats, frames, channels, options) = (desc.ir_floats, desc.frames, desc.channels, desc.options);
+    let why = match reason {
+        SilentIr::Null => "no impulse response",
+        SilentIr::Short => "impulse response shorter than one filter block",
+        SilentIr::Unusable => "impulse response in a layout not understood",
+    };
+    tracing::warn!(ir_floats, frames, channels, options, "audio DSP convolution stream plays silence: {why}");
+}
+
+/// The stream's convolver, or `None` (silence) when its IR cannot be used.
+/// Activation succeeds either way, as it did before convolution was
+/// computed: a dry reverb return is better than a title refusing audio.
+fn convolver_for(desc: &StreamDesc) -> Option<Convolver> {
+    let (options, frames, channels) = (desc.options, desc.frames, desc.channels);
+    if desc.ir.is_null() {
+        warn_silent(SilentIr::Null, desc);
+        return None;
+    }
+    // The console's IR is complex pairs, one filter block at least.
+    if desc.ir_floats < 2 * frames {
+        warn_silent(SilentIr::Short, desc);
+        return None;
+    }
+    // `ir_floats` is one channel's length; a stereo IR holds one per
+    // channel (JMAN730/project-flamingo 645abbeb).
+    let stereo_ir = options & STEREO_IR != 0;
+    let len = desc.ir_floats as usize * if stereo_ir { channels as usize } else { 1 };
+    // SAFETY: checked non-null; the title's IR holds `ir_floats` floats per
+    // IR channel and stays alive in title memory for the stream's lifetime
+    // (the console copies it here).
+    let ir = unsafe { std::slice::from_raw_parts(desc.ir, len) };
+    let convolver = Convolver::new(
+        ir,
+        desc.ir_floats as usize,
+        frames as usize,
+        channels as usize,
+        stereo_ir,
+    );
+    if convolver.is_none() {
+        warn_silent(SilentIr::Unusable, desc);
+    }
+    convolver
 }
 
 pub extern "system" fn XDspActivate(
@@ -165,32 +222,10 @@ pub extern "system" fn XDspActivate(
         "audio DSP stream activated"
     );
     let convolver = if kind == CONVOLUTION {
-        // `ir_floats` is one channel's length; a stereo IR holds one per
-        // channel (JMAN730/project-flamingo 645abbeb).
-        let stereo_ir = options & STEREO_IR != 0;
-        let len = desc.ir_floats as usize * if stereo_ir { channels as usize } else { 1 };
-        // SAFETY: `valid` checked the pointer; the title's IR holds
-        // `ir_floats` floats per IR channel and stays alive in title memory
-        // for the stream's lifetime (the console copies it here).
-        let ir = unsafe { std::slice::from_raw_parts(desc.ir, len) };
-        match Convolver::new(
-            ir,
-            desc.ir_floats as usize,
-            frames as usize,
-            channels as usize,
-            stereo_ir,
-        ) {
-            Some(convolver) => Some(convolver),
-            None => {
-                tracing::warn!(ir_floats = { desc.ir_floats }, frames, channels, options, "audio DSP convolution stream refused");
-                return E_INVALIDARG;
-            }
-        }
+        convolver_for(desc)
     } else {
         None
     };
-    // Reserve the stream only once it can be made, so a refused activation
-    // does not hold a slot.
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
@@ -377,6 +412,68 @@ mod tests {
             S_OK
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn convolution_with_an_unusable_ir_activates_and_plays_silence() {
+        const BLOCK: usize = 0x200;
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                8,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        // An IR that is only the title's end marker partition.
+        let mut marker = vec![0f32; 2 * BLOCK];
+        marker[0] = f32::from_bits(0xffff_ace1);
+        let short = vec![0f32; 4];
+        let good = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: BLOCK as u32,
+            channels: 1,
+            ir_floats: marker.len() as u32,
+            ir: marker.as_ptr(),
+        };
+        let cases = [
+            StreamDesc {
+                ir: std::ptr::null(),
+                ..good
+            },
+            StreamDesc {
+                ir_floats: short.len() as u32,
+                ir: short.as_ptr(),
+                ..good
+            },
+            good,
+        ];
+        let input = vec![0.75f32; BLOCK];
+        for desc in &cases {
+            let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+            assert_eq!(XDspActivate(dsp, desc, &mut status, &mut stream), S_OK);
+            let mut output = vec![1f32; BLOCK];
+            let command = Command {
+                gains: [1.0, 1.0],
+                input: input.as_ptr(),
+                output: output.as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+            // SAFETY: the stream's status block.
+            let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+            assert_eq!((completed, result), (ticket, S_OK));
+            assert!(output.iter().all(|&s| s == 0.0));
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 

@@ -269,6 +269,9 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
     ahead_of_other_programs();
+    // `VICTORY_CCX_PLACE`: the layout logged, and under a plan the title's
+    // processors made the process's default, before its first thread.
+    victory_gpu::ccx::start(main_image);
 }
 
 /// The title's streaming thread runs below normal priority (on the console

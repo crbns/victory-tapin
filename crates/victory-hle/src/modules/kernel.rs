@@ -434,8 +434,36 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// The title's thread affinities, with `VICTORY_CCX_PLACE` (wrapped only
+/// then; otherwise the host's own, as before): each call logged once per
+/// thread and mask; under a plan (`1`, `2`) the mask moved onto the title's
+/// processors, and what the title asked for is what it reads back. Its job
+/// system pins its workers by index on what `GetLogicalProcessorInformation`
+/// says (all of the host's processors), and a mask beats the CPU sets the
+/// placement gives the process (`victory_gpu::ccx`).
+#[cfg(windows)]
+pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, asked: *const c_void, previous: *mut c_void) -> i32 {
+    // SAFETY: the title's own arguments, as the API takes them.
+    unsafe { victory_gpu::ccx::title_set_group_affinity(thread, asked.cast(), previous.cast()) }
+}
+
+/// See [`SetThreadGroupAffinity`].
+#[cfg(windows)]
+pub extern "system" fn GetThreadGroupAffinity(thread: *mut c_void, out: *mut c_void) -> i32 {
+    // SAFETY: as above.
+    unsafe { victory_gpu::ccx::title_get_group_affinity(thread, out.cast()) }
+}
+
+/// See [`SetThreadGroupAffinity`].
+#[cfg(windows)]
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    // SAFETY: as above.
+    unsafe { victory_gpu::ccx::title_set_affinity_mask(thread, mask) }
+}
+
 pub(crate) fn module() -> HleModule {
-    HleModule {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut module = HleModule {
         name: "kernel",
         dlls: &[
             "kernel32.dll",
@@ -445,6 +473,8 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
+            // Only what is wrapped below; the rest is the host's.
+            "api-ms-win-core-processtopology-*",
         ],
         exports: vec![
             hle_export!(__p___argc),
@@ -470,7 +500,16 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
         ],
+    };
+    #[cfg(windows)]
+    if victory_gpu::ccx::wraps_title_affinity() {
+        module.exports.extend([
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(GetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+        ]);
     }
+    module
 }
 
 /// The return addresses above the caller, as `module+rva`, for logs.

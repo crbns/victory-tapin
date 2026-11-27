@@ -2002,11 +2002,43 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+            under_ceiling(used, budget, ceiling_percent())
+                && used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+                    < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// `VICTORY_CARD_CEILING_PCT` (50 to 100; unset: none, as before): a hard
+/// ceiling on the card's memory in use, in percent of its budget, above
+/// which [`room`] admits no new textures whatever the free slack in the
+/// texture blocks. The room test subtracts that slack from the use, so the
+/// card could go past its budget: 7,118 MiB in use against 7,085 in run 1
+/// (2026-11-26 23:50), where the system starts moving card memory into the
+/// PC's.
+#[cfg(windows)]
+pub(crate) fn ceiling_percent() -> Option<u64> {
+    static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_CARD_CEILING_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|percent| percent.clamp(50, 100))
+    })
+}
+
+/// [`ceiling_percent`]'s bytes of a budget of `budget`.
+#[cfg(any(windows, test))]
+fn ceiling_bytes(budget: u64, percent: u64) -> u64 {
+    (u128::from(budget) * u128::from(percent) / 100) as u64
+}
+
+/// Whether `used` bytes of the card are under the ceiling (`percent` of
+/// `budget`; `None`: no ceiling).
+#[cfg(any(windows, test))]
+fn under_ceiling(used: u64, budget: u64, percent: Option<u64>) -> bool {
+    percent.is_none_or(|percent| used < ceiling_bytes(budget, percent))
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2096,11 +2128,12 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
 /// use, the free part of the texture blocks, what is kept for card copies
-/// of title buffers and for render targets, and the line. `None` without
+/// of title buffers and for render targets, the line, and the ceiling
+/// ([`ceiling_percent`]; 0: none). `None` without
 /// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
+pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 7]> {
     if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
         return None;
     }
@@ -2113,6 +2146,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             crate::shadow::card_room_kept(),
             targets_room_kept(),
             room_line(budget),
+            ceiling_percent().map_or(0, |percent| ceiling_bytes(budget, percent)),
         ]
         .map(|bytes| bytes >> 20),
     )
@@ -5025,6 +5059,25 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    /// The hard ceiling (`VICTORY_CARD_CEILING_PCT`): real use against a
+    /// share of the budget, whatever the slack; none when unset.
+    #[test]
+    fn card_ceiling_counts_real_use() {
+        const MIB: u64 = 1 << 20;
+        // Run 1: 7,118 MiB in use against a budget of 7,085.
+        assert_eq!(ceiling_bytes(7_085 * MIB, 95), 7_085 * MIB * 95 / 100);
+        assert!(!under_ceiling(7_118 * MIB, 7_085 * MIB, Some(95)));
+        // 95 % of 7,085 MiB is 6,730.75 MiB.
+        assert!(under_ceiling(6_730 * MIB, 7_085 * MIB, Some(95)));
+        assert!(!under_ceiling(6_731 * MIB, 7_085 * MIB, Some(95)));
+        // Unset: no ceiling, even past the budget.
+        assert!(under_ceiling(7_118 * MIB, 7_085 * MIB, None));
+        // 100 %: the budget itself; no overflow on a huge budget.
+        assert!(!under_ceiling(7_085 * MIB, 7_085 * MIB, Some(100)));
+        assert_eq!(ceiling_bytes(u64::MAX, 100), u64::MAX);
+        assert!(!under_ceiling(0, 0, Some(95)));
     }
 
     /// The room kept for render targets goes once the world's targets are

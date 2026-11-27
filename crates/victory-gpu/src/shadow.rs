@@ -1700,8 +1700,11 @@ fn spin(there: impl Fn() -> bool) {
 }
 
 /// How many threads are kept for [`wide`].
+/// Under `VICTORY_CCX_PLACE`, no more than the processors they are placed
+/// on: they spin before they sleep.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+    crate::ccx::chain_threads().map_or(threads, |n| threads.min(n.max(2)))
 }
 
 fn workers() -> &'static Workers {

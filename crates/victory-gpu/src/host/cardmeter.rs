@@ -155,10 +155,13 @@ pub(crate) enum Lane {
     Copy = 1,
 }
 
-/// Pairs in each lane's ring. A pair is read about a second after its list
-/// closed, and its place used again only when the ring comes round (some
-/// seconds at a few hundred lists a frame).
-const PAIRS: [u32; 2] = [65536, 4096];
+/// Pairs in each lane's ring. A pair is read one to two seconds after its
+/// list closed, and its place used again only when the ring comes round.
+/// The drawing queue takes up to about 30,000 pairs a second; 262,144 holds
+/// some 8 s of that, so the freshness checks (half and a quarter of the
+/// ring) keep 2-4 s. Each pair is two timestamps in the heap and 16 bytes
+/// of read-back: 4 MiB of each for the drawing queue.
+const PAIRS: [u32; 2] = [262_144, 4096];
 
 struct Ring {
     heap: ID3D12QueryHeap,

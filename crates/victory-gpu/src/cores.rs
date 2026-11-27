@@ -90,6 +90,10 @@ fn ask(what: &str, from: u32) {
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
     }
+    // `VICTORY_CCX_PLACE`: placed by L3 group instead, where it has a place.
+    if crate::ccx::place(what) {
+        return;
+    }
     if stage() < from {
         return;
     }
