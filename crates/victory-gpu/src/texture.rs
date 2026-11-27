@@ -233,7 +233,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    // (All of its levels: the copy is level by level.)
+    // (All of its levels: the copy is level by level, whatever the detail
+    // cap.)
+    crate::resource::uncap(placed);
     crate::resource::want_level(placed, 0);
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
@@ -1235,6 +1237,7 @@ fn record_upload(
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
+    let metered = crate::host::cardmeter::inside(list);
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
@@ -1286,6 +1289,7 @@ fn record_upload(
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    crate::host::cardmeter::inside_end(list, metered, crate::host::cardmeter::Kind::Uploads);
 }
 
 fn fill_plane(

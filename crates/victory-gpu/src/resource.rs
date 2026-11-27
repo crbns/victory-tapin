@@ -1248,6 +1248,10 @@ pub(crate) struct HostTexture {
     /// The title's level its level 0 is ([`held_only`]): larger levels have
     /// no place in it.
     pub(crate) base: u32,
+    /// `base` is past the first level the views ask for because of the
+    /// detail cap ([`skip_levels`]): the copy is let go if the card copies
+    /// into or out of the texture ([`uncap`]).
+    pub(crate) capped: bool,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
     /// Made in place of one with fewer levels: the slots that show that one
@@ -1304,6 +1308,10 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// The card copied into or out of it ([`uncap`]): its host copies hold
+    /// every level the views ask for, whatever the detail cap
+    /// ([`skip_levels`]).
+    uncapped: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1431,7 +1439,9 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    // (Under the detail cap a view from level 0 has the levels the cap
+    // leaves: no new copy for it.)
+    if host.base == 0 || host.base <= base_level(&r.desc, first.max(cap_of(r))) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1439,6 +1449,162 @@ pub(crate) fn want_level(this: This, first: u32) {
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
+    if let Some(old) = made.take() {
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+}
+
+/// The most levels the detail cap leaves out, whatever is asked.
+#[cfg(any(windows, test))]
+const SKIP_MOST: u32 = 6;
+
+/// Under this much dedicated memory on the card the detail cap is on by
+/// default.
+#[cfg(any(windows, test))]
+const SKIP_BELOW: u64 = 10 << 30;
+
+/// The detail cap from `VICTORY_TEXTURE_SKIP_LEVELS` (`asked`: 0 is off,
+/// at most [`SKIP_MOST`]) or, unset, from the card's dedicated memory
+/// (`dedicated`, bytes): 1 under [`SKIP_BELOW`], else 0. With the reason,
+/// for the log.
+#[cfg(any(windows, test))]
+fn choose_skip(asked: Option<&str>, dedicated: Option<u64>) -> (u32, &'static str) {
+    if let Some(n) = asked.and_then(|v| v.trim().parse::<u32>().ok()) {
+        return (n.min(SKIP_MOST), "asked by VICTORY_TEXTURE_SKIP_LEVELS");
+    }
+    match dedicated {
+        Some(bytes) if bytes > 0 && bytes < SKIP_BELOW => (1, "the card has under 10 GB of its own memory"),
+        Some(bytes) if bytes > 0 => (0, "the card has 10 GB or more of its own memory"),
+        _ => (0, "the card's own memory is unknown"),
+    }
+}
+
+/// The detail cap: how many of the most detailed levels of the title's
+/// textures that fit it ([`cap_of`]) their host copies leave out, so that
+/// the textures a frame binds fit on a card of 8 GB (the queue of textures
+/// picked by index waited for room there with the fox base, and a far tree
+/// drew bright green). A copy so made is a host copy of the levels from
+/// that one on, as for views that start there ([`held_only`]): its views
+/// count levels from it (`descriptor/host.rs` `from_base`, the title's
+/// level 0 shows the copy's first level), and uploads read and copy from it
+/// (`texture.rs` `staging`). 0 is off.
+/// `VICTORY_TEXTURE_SKIP_LEVELS=<n>` (0 to 6) sets it; unset, it is 1 on a
+/// card with under 10 GB of dedicated memory, else 0 (old tree 22763ed,
+/// there by tiles of a reserved texture). Off with `VICTORY_HELD_LEVELS=0`
+/// or levels on demand (`VICTORY_LEVELS_ON_DEMAND=1`), whose host copies
+/// it uses. Decided once, when there is a host device; said once in the
+/// log. (Unit tests see textures whole unless they set the variable.)
+#[cfg(windows)]
+pub(crate) fn skip_levels() -> u32 {
+    static SKIP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&n) = SKIP.get() {
+        return n;
+    }
+    let Some(host) = crate::host::host() else {
+        return 0;
+    };
+    *SKIP.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TEXTURE_SKIP_LEVELS").ok();
+        // (Unit tests: no memory known, so off unless asked.)
+        let dedicated = if cfg!(test) { None } else { host.dedicated_video_memory() };
+        let (wanted, why) = choose_skip(asked.as_deref(), dedicated);
+        let n = if held_only() { wanted } else { 0 };
+        tracing::info!(
+            levels = n,
+            asked = asked.as_deref().unwrap_or("(unset)"),
+            dedicated_mb = dedicated.map_or(0, |b| b >> 20),
+            "texture detail cap: textures the title fills, placed in its memory, 2D, one layer, with more than {} levels \
+             and {} texels or more on the shorter side, have host copies without their {} most detailed level(s) ({}{}); \
+             VICTORY_TEXTURE_SKIP_LEVELS=0 turns it off, =<n> sets the levels, VICTORY_TEXTURE_SKIP_MIN the side; \
+             a texture the card copies into or out of is given them back",
+            n + 1,
+            skip_min(),
+            n,
+            why,
+            if wanted > 0 && n == 0 {
+                "; off: host copies of the levels viewed are off (VICTORY_HELD_LEVELS=0 or levels on demand)"
+            } else {
+                ""
+            }
+        );
+        n
+    })
+}
+
+/// The shorter side, in texels, of the top level of a texture the detail
+/// cap takes: 256, or `VICTORY_TEXTURE_SKIP_MIN` (the top level of a
+/// smaller one is a few dozen KB at most).
+#[cfg(windows)]
+fn skip_min() -> u32 {
+    static SIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SIDE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_SKIP_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(256, |side| side.max(1))
+    })
+}
+
+/// Whether the detail cap of `skip` levels takes a texture of this top
+/// level size and number of levels: more than `skip + 1` levels (two at
+/// least are held) and a shorter side of `min_side` texels or more. The
+/// caller checks the rest.
+#[cfg(any(windows, test))]
+fn cap_fits(width: u64, height: u32, levels: u16, skip: u32, min_side: u32) -> bool {
+    skip > 0 && u32::from(levels) > skip + 1 && width.min(u64::from(height)) >= u64::from(min_side)
+}
+
+/// The levels the detail cap ([`skip_levels`]) leaves out of title texture
+/// `r`'s host copy: 0 if it is off, if the card copied into or out of the
+/// texture ([`uncap`]), or if the texture's size or levels do not fit
+/// ([`cap_fits`]). The caller has checked that the title fills the texture
+/// (no target, depth or unordered access), placed it, 2D, one layer, and
+/// that it is no view of a texture the host writes ([`alias_of`]).
+/// [`base_level`] then keeps whole blocks and readable levels.
+#[cfg(windows)]
+fn cap_of(r: &Resource) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let skip = skip_levels();
+    let d = &r.desc;
+    if skip == 0
+        || r.host.uncapped.load(Relaxed)
+        || !cap_fits(d.width, d.height, d.mip_levels, skip, skip_min())
+    {
+        return 0;
+    }
+    skip
+}
+
+/// The detail cap since the start: host copies made without the levels it
+/// leaves out; such copies let go because the card copied into or out of
+/// their texture ([`uncap`]).
+#[cfg(windows)]
+pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The card is about to copy into or out of title texture `this`
+/// (`list.rs` copies and resolves, `texture.rs` `alias`): the subresources
+/// it names are the title's, so its host copy must have them all from the
+/// first level its views ask for. A copy held without the detail cap's
+/// levels ([`skip_levels`]) is let go, as [`want_level`] lets one go, and
+/// the texture is never capped again; the next use makes the new one
+/// (filled from title memory first, as the staging buffer is kept). Call
+/// before the copy asks for the host copy.
+#[cfg(windows)]
+pub(crate) fn uncap(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || skip_levels() == 0 {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.host.uncapped.swap(true, Relaxed) {
+        return;
+    }
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if !made.as_ref().is_some_and(|(host, _)| host.capped) {
+        return;
+    }
+    r.host.grown.store(true, Relaxed);
+    CAPPED[1].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
@@ -1703,14 +1869,22 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
+        // The detail cap ([`skip_levels`]) moves that level past the most
+        // detailed ones it leaves out ([`cap_of`]).
         let mut base = 0;
+        let mut capped = false;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
-            }
+            let asked = if first == u32::MAX { 0 } else { base_level(&r.desc, first) };
+            let cap = cap_of(r);
+            base = match (cap, first) {
+                (0, _) => asked,
+                (cap, u32::MAX) => base_level(&r.desc, cap),
+                (cap, first) => base_level(&r.desc, first.max(cap)),
+            };
+            capped = base > asked;
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -1738,11 +1912,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.capped = capped;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
+        }
+        if capped {
+            CAPPED[0].fetch_add(1, Relaxed);
         }
         host.filled = fills(&r.desc);
         if host.filled {
@@ -2525,6 +2703,7 @@ impl HostTexture {
             filled: false,
             tiled: None,
             base: 0,
+            capped: false,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -2550,6 +2729,7 @@ impl HostTexture {
             filled: false,
             tiled: Some(tiled),
             base: 0,
+            capped: false,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -2932,6 +3112,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            uncapped: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4808,6 +4989,28 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// The detail cap: asked, or 1 on a card under 10 GB; and the textures
+    /// it takes.
+    #[test]
+    fn the_detail_cap_is_chosen_by_the_card_and_fits_large_textures() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(choose_skip(None, Some(8 * GB)).0, 1);
+        assert_eq!(choose_skip(None, Some(10 * GB)).0, 0);
+        assert_eq!(choose_skip(None, Some(12 * GB)).0, 0);
+        assert_eq!(choose_skip(None, None).0, 0);
+        assert_eq!(choose_skip(Some("0"), Some(8 * GB)).0, 0);
+        assert_eq!(choose_skip(Some(" 2 "), Some(12 * GB)).0, 2);
+        assert_eq!(choose_skip(Some("40"), None).0, SKIP_MOST);
+        assert_eq!(choose_skip(Some("x"), Some(8 * GB)).0, 1);
+        // Large, with levels to spare: taken.
+        assert!(cap_fits(2048, 2048, 12, 1, 256));
+        assert!(cap_fits(256, 512, 3, 1, 256));
+        // Too few levels, too small, or off: not.
+        assert!(!cap_fits(2048, 2048, 2, 1, 256));
+        assert!(!cap_fits(1024, 128, 11, 1, 256));
+        assert!(!cap_fits(2048, 2048, 12, 0, 256));
     }
 
     /// The texture queue's line: the budget less 768 MiB or 5 %, never under

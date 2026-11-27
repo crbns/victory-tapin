@@ -1573,7 +1573,12 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    // (`VICTORY_CARD_METER=1`: its card time, a piece of ours in the
+    // title's list.)
+    let metered = crate::host::cardmeter::inside(host);
+    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    crate::host::cardmeter::inside_end(host, metered, crate::host::cardmeter::Kind::Dlss);
+    let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };

@@ -726,6 +726,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
+    let metered = crate::host::cardmeter::inside(list);
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
@@ -765,6 +766,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         }
     }
+    crate::host::cardmeter::inside_end(list, metered, crate::host::cardmeter::Kind::Ambient);
     true
 }
 

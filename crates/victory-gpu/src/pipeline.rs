@@ -317,6 +317,15 @@ impl Shader {
         self.hash == stock || self.stands_for().iter().any(|h| h == stock)
     }
 
+    /// The hash to name this program by where the title's are compared (the pass meter's table): its own, or for a shader made from pieces the logged hash of a title container of the same program (the first the book of earlier runs has; its own with "pieces " before it if the book has none).
+    pub(crate) fn title_hash(&self) -> std::borrow::Cow<'_, str> {
+        match (self.program, self.stands_for().first()) {
+            (None, _) => self.hash.as_str().into(),
+            (Some(_), Some(stock)) => stock.as_str().into(),
+            (Some(_), None) => format!("pieces {}", self.hash).into(),
+        }
+    }
+
     /// Whether the program carries `name` (one of `known::NAMES`): in its own container, or for a shader from pieces, which holds no names as text, in a title container of the same program that the book of earlier runs has.
     pub(crate) fn has_name(&self, name: &[u8]) -> bool {
         self.container.windows(name.len()).any(|w| w == name)

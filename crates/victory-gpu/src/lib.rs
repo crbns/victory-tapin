@@ -19,7 +19,8 @@
 mod ambient;
 #[cfg(windows)]
 mod aspect;
-#[cfg(all(windows, feature = "diagnostics"))]
+// In every build for `VICTORY_SHOTS`; the rest of it with diagnostics.
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod compose;

@@ -49,6 +49,10 @@
 //! the air writes there: in place nothing tells the flights' writes, so
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
+//!
+//! With `VICTORY_PORT_MIRROR=1` as well, the root constant views of ported
+//! memory read a mirror in the card's memory, filled by copies at
+//! submission (`crate::host::mirror`); everything else stays in place.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -565,6 +565,9 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// Another number each time the host list gets other targets, with the
+    /// pass meter on (`crate::host::passmeter`; 0 otherwise).
+    targets_gen: u64,
 }
 
 impl Drop for State {
@@ -1134,6 +1137,14 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
+        // Renderer port #1's mirror (`VICTORY_PORT_MIRROR`): constants of
+        // ported memory out of the card's memory.
+        let gpu = if srv {
+            crate::host::mirror::root_srv(&shadow, address);
+            gpu
+        } else {
+            list.mirror_constants(&shadow, address, len).unwrap_or(gpu)
+        };
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
@@ -1510,6 +1521,10 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        if crate::host::passmeter::on() {
+            static TARGETS: AtomicU64 = AtomicU64::new(0);
+            self.targets_gen = TARGETS.fetch_add(1, Ordering::Relaxed) + 1;
+        }
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
@@ -3794,6 +3809,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        self.pass_at(list, Some(p), true);
         let timed = timed.map(|began| crate::memory::builder_time(0, began));
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3831,6 +3847,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        pass_count(list, crate::host::passmeter::Op::Dispatch);
         self.buffers_written();
         if let Some(began) = timed {
             crate::memory::builder_time(2, began);
@@ -4357,6 +4374,7 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        self.pass_at(list, None, false);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -4378,6 +4396,7 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    pass_count(list, crate::host::passmeter::Op::Draw);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4838,6 +4857,7 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        self.pass_at(list, None, false);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::streamline::hudless_wanted() {
@@ -4876,6 +4896,7 @@ impl State {
                     scissors(list, &self.scissors);
                 }
             }
+            pass_count(list, crate::host::passmeter::Op::Draw);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5293,6 +5314,7 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        self.pass_at(list, None, false);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {
@@ -5313,6 +5335,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            pass_count(list, crate::host::passmeter::Op::Draw);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5461,6 +5484,8 @@ impl State {
             ));
             return false;
         }
+        // (Before the clamp, which is recorded for this execution.)
+        self.pass_at(list, Some(p), kind == DISPATCH);
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -5708,7 +5733,73 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        pass_count(list, crate::host::passmeter::Op::Indirect(max));
         true
+    }
+
+    /// The pass meter (`crate::host::passmeter`): a draw or dispatch of
+    /// the list's pipeline (`p`, else found) and, for a draw, its targets
+    /// is to be recorded; in a sampled recording a span begins there if
+    /// they changed. One cached check when the meter is off.
+    #[inline]
+    fn pass_at(&self, list: &HostList, p: Option<&HostPipeline>, compute: bool) {
+        use crate::host::passmeter;
+        if !passmeter::on() || !passmeter::sampled(list) {
+            return;
+        }
+        let Some(p) = p.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
+            return;
+        };
+        let key = (p.pso.as_raw() as usize, if compute { u64::MAX } else { self.targets_gen });
+        passmeter::at(list, key, || {
+            let targets = if compute { "compute".into() } else { self.pass_targets() };
+            (passmeter::pipeline_label(p), targets)
+        });
+    }
+
+    /// The host list's render targets and depth, for the pass meter.
+    fn pass_targets(&self) -> std::sync::Arc<str> {
+        use crate::host::passmeter::{Target, targets_label};
+        let Some((colour, depth)) = &self.host_targets else {
+            return targets_label(&[], None);
+        };
+        // A view's format (the host's) and the size of its mip: the
+        // record's words are its description's (format, dimension, ...).
+        let target = |&(texture, (resource, words)): &TargetKey, depth: bool| -> Option<Target> {
+            if texture == 0 {
+                return None;
+            }
+            let host = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live host texture.
+            let desc = unsafe { host.GetDesc() };
+            let described = words[0] != 0;
+            let format = if described && words[1] != 0 {
+                crate::resource::target_format(crate::resource::pc_format(words[1]))
+            } else {
+                desc.Format.0 as u32
+            };
+            // Texture 2D or its array (render targets 4 and 5, depth 3 and
+            // 4): the mip slice is the first word after the dimension (and
+            // the depth view's flags).
+            let mip = match (described, depth, words[2]) {
+                (true, false, 4 | 5) => words[3],
+                (true, true, 3 | 4) => words[4],
+                _ => 0,
+            };
+            let width = desc.Width.checked_shr(mip).unwrap_or(0).max(1);
+            let height = desc.Height.checked_shr(mip).unwrap_or(0).max(1);
+            Some(Target { format, width: width as u32, height })
+        };
+        let colours: Vec<Option<Target>> = colour.iter().map(|k| target(k, false)).collect();
+        targets_label(&colours, depth.as_ref().and_then(|k| target(k, true)))
+    }
+}
+
+/// What was recorded in the pass meter's span (`crate::host::passmeter`).
+#[inline]
+fn pass_count(list: &HostList, op: crate::host::passmeter::Op) {
+    if crate::host::passmeter::on() {
+        crate::host::passmeter::count(list, op);
     }
 }
 

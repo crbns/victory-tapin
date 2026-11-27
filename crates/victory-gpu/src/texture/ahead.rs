@@ -279,9 +279,12 @@ impl Worker {
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
+            use crate::host::cardmeter;
+            let metered = cardmeter::begin(&self.list, cardmeter::Lane::Copy);
             for job in jobs {
                 job.record(&self.list);
             }
+            cardmeter::end(&self.list, metered, cardmeter::Kind::CopyUploads);
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;

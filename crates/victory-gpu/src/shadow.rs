@@ -3705,6 +3705,9 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // (Renderer port #1's mirror: the list's root constant views from
+            // here on are read in place.)
+            crate::host::mirror::wrote(list, address);
             return;
         }
         // Write-combined title memory, which the title's CPU does not read

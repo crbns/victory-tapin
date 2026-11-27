@@ -2,19 +2,77 @@
 //! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. Only in builds with diagnostics.
+//!
+//! In any build, `VICTORY_SHOTS=<folder>` saves a picture of the presented
+//! frame every `VICTORY_SHOTS_EVERY_S` seconds (5 unless said), as
+//! `shot-<seconds>s-frame-<n>.png` at half size: what a run looked like,
+//! next to its stats (`VICTORY_STATS`). A saved frame is presented on a
+//! list of its own and read back at once, so it costs that frame a wait
+//! for the card. Unset, nothing here runs but one look at a cached answer
+//! per present.
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::path::PathBuf;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// The folder frames go to, if capturing.
+/// The folder frames go to, if capturing: `VICTORY_CAPTURE` (builds with
+/// diagnostics), else `VICTORY_SHOTS` (any build). Made if missing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     FOLDER
-        .get_or_init(|| std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from))
+        .get_or_init(|| {
+            let capture = if cfg!(feature = "diagnostics") { std::env::var_os("VICTORY_CAPTURE") } else { None };
+            let folder = capture
+                .or_else(|| std::env::var_os("VICTORY_SHOTS"))
+                .filter(|f| !f.is_empty())
+                .map(PathBuf::from);
+            if let Some(folder) = &folder {
+                let _ = std::fs::create_dir_all(folder);
+            }
+            folder
+        })
         .as_ref()
 }
+
+/// `VICTORY_SHOTS=<folder>`: whether frame `n` is the first presented since
+/// the last picture was taken `VICTORY_SHOTS_EVERY_S` seconds (5 unless
+/// said, at least 0.1) or more ago. Asked more than once for a frame, it
+/// answers the same.
+fn shot_due(n: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<Option<(std::time::Instant, u64)>> = std::sync::OnceLock::new();
+    let Some((start, every_ms)) = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHOTS").filter(|f| !f.is_empty())?;
+        let secs = std::env::var("VICTORY_SHOTS_EVERY_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite())
+            .unwrap_or(5.0);
+        tracing::info!("VICTORY_SHOTS: a picture of the presented frame every {:.1} s", secs.max(0.1));
+        Some((std::time::Instant::now(), (secs.max(0.1) * 1000.0) as u64))
+    }) else {
+        return false;
+    };
+    // The frame last taken as a shot, and when (ms into the run).
+    static SHOT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    if SHOT_FRAME.load(Relaxed) == n {
+        return true;
+    }
+    let now = start.elapsed().as_millis() as u64;
+    let last = LAST_MS.load(Relaxed);
+    if now >= last + every_ms && LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        SHOT_FRAME.store(n, Relaxed);
+        SHOT_SECONDS.store(now / 1000, Relaxed);
+        return true;
+    }
+    false
+}
+
+/// The run's second at the last timed picture, for its name.
+static SHOT_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
@@ -144,6 +202,12 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    if shot_due(n) {
+        return true;
+    }
+    if !capturing() {
+        return false;
+    }
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -152,12 +216,29 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    n.is_power_of_two() || listed(n) || before_world || in_world
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
+/// Whether `VICTORY_CAPTURE` names the folder (builds with diagnostics):
+/// the frames of [`wanted`] other than the timed pictures of
+/// `VICTORY_SHOTS`, which alone saves nothing else.
+fn capturing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_CAPTURE").is_some_and(|f| !f.is_empty()) && folder().is_some()
+    })
+}
+
+/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`: a
+/// timed picture of `VICTORY_SHOTS` as `shot-<seconds>s-frame-<n>`, else
+/// `frame-<n>`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    if shot_due(n) {
+        let secs = SHOT_SECONDS.load(std::sync::atomic::Ordering::Relaxed);
+        save_as(&format!("shot-{secs:05}s-frame-{n}"), width, height, pitch, bgra, rows);
+    } else {
+        save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    }
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
@@ -362,6 +443,7 @@ fn dump_on() -> bool {
 }
 
 /// Notes a title texture the frame being built renders to or writes.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn note_target(resource: crate::object::This) {
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
         return;

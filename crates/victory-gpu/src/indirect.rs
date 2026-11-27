@@ -440,7 +440,9 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
+    let metered = crate::host::cardmeter::inside(list);
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    crate::host::cardmeter::inside_end(list, metered, crate::host::cardmeter::Kind::Clamps);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -603,7 +605,9 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    let metered = crate::host::cardmeter::inside(list);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    crate::host::cardmeter::inside_end(list, metered, crate::host::cardmeter::Kind::Clamps);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))

@@ -136,11 +136,17 @@ pub(super) struct Writer {
 
 /// What `items` of the line write.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
+    writers_of(items, true)
+}
+
+/// [`writers`]; without the flights' shader writes (`back`) unless `back`:
+/// with [`lean`] those are looked at in each flight's [`Joined`].
+fn writers_of(items: &[Late], back: bool) -> Vec<Writer> {
     let mut out = Vec::new();
     for item in items {
         match item {
             Late::Run(flight) => {
-                for (shadow, ranges) in &flight.back {
+                for (shadow, ranges) in flight.back.iter().filter(|_| back) {
                     out.extend(ranges.iter().map(|&(from, to)| Writer {
                         shadow: Some(shadow.clone()),
                         from,
@@ -170,6 +176,78 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
         }
     }
     out
+}
+
+/// Whether the steps done on the card look for what holds the bytes they
+/// read in each flight's shader writes joined once per flight
+/// (`VICTORY_CARD_STEPS_LEAN=1`; off by default: as before).
+///
+/// Before, every submission sent ahead with flights in the air copied every
+/// range that every flight in the air declared its shaders write into one
+/// list (a host copy's reference counted again for each), and each place a
+/// step reads was looked for in all of that list, one range after the other.
+/// Planning these steps grew with the fills behind it, 1.5 us of the
+/// submitting thread for each (run 20261127-015019: 6.3 ms a frame at 4,000
+/// fills, 13.8 ms at 8,100 in the heavy frames; run 20261127-003419 14.9 ms
+/// at 9,600), a sixth of its frame; a flight stays in the air for the next
+/// submissions, so each of its ranges was copied and looked through as many
+/// times.
+///
+/// What changes: a flight's ranges are sorted and joined by host copy once,
+/// the first time a submission behind it plans, and a place is looked for in
+/// them by halving. What a place's holder is does not change: a host copy is
+/// found when one of its ranges meets the place, as before; ranges that hold
+/// no byte are kept apart and looked at one by one, as before. The other
+/// writers (read-backs, values written behind flights, copies done on the
+/// card, the flights being landed) are copied out as before. Where a place is
+/// refused for two reasons at once the reason told may be the other one;
+/// refused it is either way.
+fn lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_LEAN"))
+}
+
+/// A flight's shader writes by host copy ([`lean`]): the copy, its ranges in
+/// order and joined, and those that hold no byte.
+pub(super) type Joined = Vec<(Arc<Shadow>, Vec<(usize, usize)>, Vec<(usize, usize)>)>;
+
+/// The [`Joined`] of `flight`, made the first time it is asked for.
+fn joined(flight: &Flight) -> Arc<Joined> {
+    flight
+        .joined
+        .get_or_init(|| {
+            PLANNING[8].fetch_add(1, Ordering::Relaxed);
+            Arc::new(joined_of(&flight.back))
+        })
+        .clone()
+}
+
+/// The [`Joined`] of a flight's shader writes `back`.
+fn joined_of(back: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Joined {
+    back.iter()
+        .map(|(shadow, ranges)| {
+            let mut joined = Vec::new();
+            join_ranges(&mut joined, ranges.iter().copied());
+            let empty = ranges.iter().copied().filter(|r| r.0 >= r.1).collect();
+            (shadow.clone(), joined, empty)
+        })
+        .collect()
+}
+
+/// Since the last frame-rate line, of the planning of steps done on the card
+/// (in every build, a few clock reads a submission): nanoseconds looking
+/// whether flights are in the way at all, choosing the steps, finding what
+/// holds their bytes, recording the list, pointing the slots; then the
+/// writers copied out to look through, the places read, the pages asked
+/// whether they are mapped, and the flights whose writes were joined
+/// ([`lean`]).
+static PLANNING: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// Adds the time since `*at` to [`PLANNING`]'s part `i`, and starts the next.
+fn lap(i: usize, at: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    PLANNING[i].fetch_add((now - *at).as_nanos() as u64, Ordering::Relaxed);
+    *at = now;
 }
 
 /// The destinations of copies done here that have not landed.
@@ -400,16 +478,32 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
-/// The host copy that holds `[from, to)` on the card once what `writers`
-/// write is there: the one they all write it through, or without any the
-/// one shaders would be given.
+/// [`holder_in`] with every writer in `writers`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    holder_in(&[], writers, from, to)
+}
+
+/// The host copy that holds `[from, to)` on the card once what `writers`
+/// and `flights` (their shader writes joined, [`lean`]) write is there: the
+/// one they all write it through, or without any the one shaders would be
+/// given.
+fn holder_in(flights: &[Arc<Joined>], writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
             (None, _) => return Err("a read-back or a value behind a flight is written there"),
             (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
             (Some(s), _) => found = Some(s),
+        }
+    }
+    for (shadow, ranges, empty) in flights.iter().flat_map(|f| f.iter()) {
+        if !touches(ranges, from, to) && !empty.iter().any(|&r| meet(r, (from, to))) {
+            continue;
+        }
+        match found {
+            Some(f) if !Arc::ptr_eq(shadow, f) => return Err("flights write it through two host copies"),
+            _ => found = Some(shadow),
         }
     }
     let shadow = match found {
@@ -546,6 +640,7 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
     const PAGE: usize = 4096;
     (from / PAGE..to.div_ceil(PAGE)).all(|page| {
         known.contains_key(&page) || {
+            PLANNING[7].fetch_add(1, Ordering::Relaxed);
             let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
             if there {
                 known.insert(page, ());
@@ -751,6 +846,7 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        let mut clock = std::time::Instant::now();
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -758,7 +854,9 @@ impl Host {
             }
             (line.written.clone(), copies(&line))
         };
-        blocked_by(&written, runs, false)?;
+        let blocked = blocked_by(&written, runs, false);
+        lap(0, &mut clock);
+        blocked?;
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
@@ -779,21 +877,37 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
+        let mut clock = std::time::Instant::now();
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let chosen = plan(&does, stage(), placed_order(), &mut None);
+        lap(1, &mut clock);
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
         spent.next("steps on the card: what holds their bytes");
-        let mut writers = {
+        let lean = lean();
+        let (flights, mut writers) = {
             let line = line();
-            let mut all = writers(&line.line);
+            let flights: Vec<Arc<Joined>> = if lean {
+                line.line
+                    .iter()
+                    .filter_map(|l| match l {
+                        Late::Run(flight) => Some(joined(flight)),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut all = writers_of(&line.line, !lean);
             all.extend(line.landing.iter().map(|w| Writer {
                 shadow: w.shadow.clone(),
                 ..*w
             }));
-            all
+            (flights, all)
         };
+        PLANNING[5].fetch_add(writers.len() as u64, Ordering::Relaxed);
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
@@ -816,7 +930,11 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, src, src + len)?;
+                    let from = holder_in(&flights, &writers, src, src + len);
+                    if from.is_err() {
+                        lap(2, &mut clock);
+                    }
+                    let from = from?;
                     held.insert((src, len), from.clone());
                     from
                 }
@@ -834,12 +952,13 @@ impl Host {
                     let at = end;
                     end = (end + len as u64).next_multiple_of(256);
                     places.insert(place, at);
+                    PLANNING[6].fetch_add(1, Ordering::Relaxed);
                     at
                 }
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = holder_in(&flights, &writers, dst, dst + len)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
@@ -871,6 +990,7 @@ impl Host {
                 to,
             });
         }
+        lap(2, &mut clock);
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -924,6 +1044,7 @@ impl Host {
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+        lap(3, &mut clock);
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
@@ -939,6 +1060,7 @@ impl Host {
                 }
             }
         });
+        lap(4, &mut clock);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -963,6 +1085,7 @@ impl Host {
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
+        list.meter_as(super::cardmeter::Kind::Steps);
         Some(Own { list, between })
     }
 }
@@ -1003,6 +1126,23 @@ pub(super) fn log(frames: f64) {
         d[1],
         d[2] / 1024.0,
         d[3],
+    );
+    let p: [f64; 9] = std::array::from_fn(|i| PLANNING[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "planning steps done on the card, per frame, the submitting thread: {:.2} ms looking whether flights are in the \
+         way, {:.2} choosing the steps, {:.2} finding what holds their bytes ({:.0} places read, {:.0} pages asked whether \
+         they are mapped, {:.0} writes in the air copied out to look through, {:.1} flights' writes joined: \
+         VICTORY_CARD_STEPS_LEAN=1 joins them once, now {}), {:.2} the list, {:.2} the slots",
+        p[0] / 1e6,
+        p[1] / 1e6,
+        p[2] / 1e6,
+        p[6],
+        p[7],
+        p[5],
+        p[8],
+        if lean() { "on" } else { "off" },
+        p[3] / 1e6,
+        p[4] / 1e6,
     );
     // The refusals by reason, most often first (release too): what keeps
     // the rest of the steps from being done on the card.
@@ -1296,6 +1436,41 @@ mod tests {
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
         assert!(holder(&writers, 104, 120).is_err());
+    }
+
+    /// With `VICTORY_CARD_STEPS_LEAN` a place finds the same holder, or is
+    /// refused, as with every range copied out and looked through: ranges
+    /// that overlap, touch, hold no byte, and two copies of one memory.
+    #[test]
+    fn joined_writes_find_what_all_ranges_find() {
+        let mut room = vec![0u8; 0x10000];
+        let a = Shadow::unbacked(0x1000, room.as_mut_ptr(), 0x10000, false);
+        let b = Shadow::unbacked(0x1000, room.as_mut_ptr(), 0x10000, false);
+        let back = vec![
+            (a.clone(), vec![(0x5000, 0x5100), (0x1000, 0x1100), (0x1080, 0x1200), (0x3000, 0x3000), (0x1200, 0x1240)]),
+            (b.clone(), vec![(0x8000, 0x8100)]),
+            (a.clone(), vec![(0x9800, 0x9900)]),
+        ];
+        let rest = vec![Writer { shadow: None, from: 0x9000, to: 0x9010, copy: false }];
+        let mut all: Vec<Writer> = back
+            .iter()
+            .flat_map(|(s, ranges)| ranges.iter().map(|&(from, to)| Writer { shadow: Some(s.clone()), from, to, copy: false }))
+            .collect();
+        all.extend(rest.iter().map(|w| Writer { shadow: w.shadow.clone(), ..*w }));
+        let flights = [Arc::new(joined_of(&back))];
+        let mut looked = 0;
+        for from in (0x0f00..0xa000).step_by(0x30) {
+            for len in [1, 0x40, 0x200, 0x5000] {
+                let (to, by_all, by_joined) = (from + len, holder(&all, from, from + len), holder_in(&flights, &rest, from, from + len));
+                match (by_all, by_joined) {
+                    (Ok(x), Ok(y)) => assert!(Arc::ptr_eq(&x, &y), "{from:#x}..{to:#x}"),
+                    (Err(_), Err(_)) => {}
+                    (x, y) => panic!("{from:#x}..{to:#x}: {:?} against {:?}", x.map(|s| s.id()), y.map(|s| s.id())),
+                }
+                looked += 1;
+            }
+        }
+        assert!(looked > 1000);
     }
 
     /// Reads are all before writes, between two buffers and within one, and

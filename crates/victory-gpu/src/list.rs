@@ -317,6 +317,13 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// What the card meter counts a host list of a title's list of `kind` as
+/// (`crate::host::cardmeter`).
+#[cfg(windows)]
+fn title_kind(kind: u32) -> crate::host::cardmeter::Kind {
+    crate::host::cardmeter::Kind::title(kind)
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -330,7 +337,11 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _)) => {
+            // (Idle since its reset, maybe for long: `cardmeter`.)
+            list.meter_fresh();
+            Some(list)
+        }
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -408,6 +419,7 @@ fn cut(this: This, wait: ValueWait) {
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
     }
+    fresh.meter_as(title_kind(list.kind));
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
@@ -481,6 +493,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        fresh.meter_as(title_kind(list.kind));
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -556,6 +569,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
+            fresh.meter_as(title_kind((*list).kind));
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
@@ -680,7 +694,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(list) => {
+                list.meter_as(title_kind(kind));
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
                 None
@@ -980,6 +997,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        // Both whole, whatever the detail cap (`crate::resource::uncap`).
+        crate::resource::uncap(dst);
+        crate::resource::uncap(src);
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1078,6 +1098,10 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        // The title's subresources on both sides, whatever the detail cap
+        // (`crate::resource::uncap`; a buffer is left as it is).
+        crate::resource::uncap(dst.resource);
+        crate::resource::uncap(src.resource);
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1348,6 +1372,9 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    // As for a copy (`crate::resource::uncap`).
+    #[cfg(windows)]
+    crate::resource::uncap(dst);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -2294,6 +2321,7 @@ fn value_written(this: This, address: u64, value: u64) {
             return;
         };
         current.close();
+        fresh.meter_as(title_kind(list.kind));
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
