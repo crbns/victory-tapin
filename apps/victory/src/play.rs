@@ -44,6 +44,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
+    // A frame's texture passes within 8 ms together (Kemerd 2be0a9f6, from
+    // foxhound 0.2.0-pre.4 PR #13; its launcher sets 8)
+    ("VICTORY_TEXSPK_PASS_MS", "8"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),

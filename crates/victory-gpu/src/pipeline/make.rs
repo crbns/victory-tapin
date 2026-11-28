@@ -282,6 +282,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
     }
+    // The screen probes' ray activation: left out by default without the
+    // structure builder; `VICTORY_ACTIVATE_RAYS=1` runs it. Kemerd 2be0a9f6
+    // runs it by default (`=0` leaves it out there): a tester bisected that
+    // leaving it out keeps the probes stale, with a magenta or violet cast on
+    // surfaces lit mostly by them, at no frame-rate gain (notes\
+    // upstream-review-20261127.md, item 3h). Kept off here for now so runs
+    // stay comparable with the last baseline.
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
         if builder_asked() {

@@ -91,6 +91,43 @@ enum Retired {
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
 
+/// Waits until the host's fence has reached `value` (a submission sent
+/// before: `VICTORY_WC_BAR_FENCED`), two seconds at most. `None` if it had
+/// already (or there is no host); else the microseconds waited, and whether
+/// the wait ran out.
+pub(crate) fn wait_fence(value: u64) -> Option<(u64, bool)> {
+    let host = host()?;
+    // SAFETY: a plain query of our own fence.
+    if unsafe { host.fence.GetCompletedValue() } >= value {
+        return None;
+    }
+    thread_local! {
+        // SAFETY: a plain event of this thread's own, never closed (threads
+        // that wait are the submitting one and the refresh workers).
+        static EVENT: Option<HANDLE> = unsafe { CreateEventW(None, false, false, None) }.ok();
+    }
+    let began = std::time::Instant::now();
+    let mut out = false;
+    match EVENT.with(|e| *e) {
+        // SAFETY: our fence and this thread's event.
+        Some(event) if unsafe { host.fence.SetEventOnCompletion(value, event) }.is_ok() => {
+            // SAFETY: as above.
+            out = unsafe { WaitForSingleObject(event, 2000) } != windows::Win32::Foundation::WAIT_OBJECT_0;
+        }
+        _ => {
+            // SAFETY: a plain query of our own fence.
+            while unsafe { host.fence.GetCompletedValue() } < value {
+                if began.elapsed() > std::time::Duration::from_secs(2) {
+                    out = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+    Some((began.elapsed().as_micros() as u64, out))
+}
+
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -6543,6 +6580,9 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        // The fence this submission will signal (the first, without the
+        // relay): `VICTORY_WC_BAR_FENCED` waits for the ones before it.
+        crate::shadow::preparing_fence(*submitted + 1);
         let started = std::time::Instant::now();
         ahead.part(14);
         #[cfg(feature = "diagnostics")]
@@ -9419,6 +9459,8 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        // (`VICTORY_WC_BAR_FENCED`: this submission names the copy.)
+        shadow.bar_named();
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
@@ -9445,6 +9487,13 @@ impl Batch {
     fn add_set(&mut self, set: &std::sync::Arc<sets::CopySet>) {
         let due = self.sets.due(set);
         let members = set.members();
+        // Every member is named by this submission's lists, due or not
+        // (`VICTORY_WC_BAR_FENCED`).
+        if crate::shadow::wc_bar_fenced() != 0 {
+            for m in members.iter() {
+                m.shadow.bar_named();
+            }
+        }
         if sets::check() && !sets::naive() {
             let mut done = vec![false; members.len()];
             for &i in &due {
@@ -10558,6 +10607,7 @@ impl Meter {
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
+            crate::shadow::wc_bar_line(frames);
         }
         {
             let [own, asking, still, all] =

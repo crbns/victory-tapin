@@ -2432,6 +2432,14 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// Whether a texture whose host copy [`let_go_idle`] let go leaves the looks
+/// until used again (on; `VICTORY_LET_GO_UNSTAMP=0`: kept stamped).
+#[cfg(windows)]
+fn let_go_unstamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LET_GO_UNSTAMP").is_none_or(|v| v != "0"))
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2549,6 +2557,16 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // Not used since: the looks pass it by (`used == 0`) until
+                // a use makes its copy again. Kept, it stayed idle and every
+                // look over the line sorted and locked it, finding nothing
+                // to let go: a look cost 3 ms after a minute and 14 ms after
+                // 30 (foxhound issue #12, via Kemerd 2be0a9f6). The next use
+                // stamps it under this lock (`hosted`).
+                // `VICTORY_LET_GO_UNSTAMP=0`: kept stamped, as before.
+                if let_go_unstamp() {
+                    r.host.used.store(0, Relaxed);
+                }
                 made.take()
             } else {
                 None
@@ -3168,7 +3186,9 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        // (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: shaders may write it,
+        // which `VICTORY_WC_BAR` asks.)
+        crate::shadow::register_buffer(at, resource.data() as u64, desc.width, desc.flags & 4 != 0);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
