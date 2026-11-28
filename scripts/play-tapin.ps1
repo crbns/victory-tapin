@@ -125,6 +125,18 @@ $settings = [ordered]@{
     # The screen probes' ray activation runs (left out otherwise without a structure builder): fewer stale probes,
     # less magenta or violet cast
     VICTORY_ACTIVATE_RAYS = '1'
+    # The title hears its own memory use, not the whole process (it thought it was over its limit).
+    VICTORY_XMEM_USED = 'title'
+    # Texture correctness: retry after out-of-memory, fresh and re-checked slots in turns, no-wait refreshes that
+    # took nothing made due again, no upload while a DirectStorage read writes the memory, BCPack decoder fixes.
+    VICTORY_TEXTURE_OOM_RETRY = '1'; VICTORY_QUEUE_TURNS = '1'; VICTORY_NO_WAIT_FALLBACK = '1'; VICTORY_DS_HOLD = '1'
+    VICTORY_BCPACK_FIXES = '1'
+    # CPU: per-draw fast paths, write-watch askings that hold only their pages, helper and DirectStorage thread
+    # priorities (r24: 16.7 fps at 6-7.5k draws, 15.5 at 7.5-9k, against 15.4 / 13.8 in r21).
+    VICTORY_DRAW_FAST = '1'; VICTORY_ASK_HOLD_PAGES = '1'; VICTORY_HELPER_PRIORITY = '1'
+    VICTORY_DS_PRIORITY = '-1'; VICTORY_DS_WORKERS = '12'
+    # Shared-memory bounds and loop atomics in translated shaders.
+    VICTORY_LDS_BOUNDS = '1'; VICTORY_LDS_LOOP_ATOMICS = '1'
 }
 if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
 if ($Res -eq '1080') { $settings.VICTORY_DISPLAY_MODE = '1920x1080' }

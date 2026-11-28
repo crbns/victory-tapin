@@ -40,6 +40,16 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// The root SRV `t<SLOT_VIEW_MAP>` in [`ROOT_CBV_SPACE`] of a shader translated with the view
+/// map on ([`set_view_remap`]): a raw buffer of [`VIEW_MAP_COUNT`] dwords the host keeps, dword
+/// `i` the host heap slot that view index `i` reads (the title's slot `i`, or the host's own
+/// dynamic slot `i` past the title's). Every view-heap index a shader computes goes through it,
+/// tables' as well as picked ones, so that a host heap smaller than the title's (NVIDIA:
+/// 1,000,000 views; the retail game's heap has 1,245,184) holds every title slot that has a view.
+pub const SLOT_VIEW_MAP: u8 = 251;
+/// Dwords of the [`SLOT_VIEW_MAP`] buffer: view indices are clamped to its last.
+pub const VIEW_MAP_COUNT: u32 = 1 << 21;
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -165,6 +175,30 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether shaders translated now read view-heap slots through the host's view map
+/// ([`SLOT_VIEW_MAP`]; the host's `VICTORY_VIEW_REMAP`).
+static VIEW_REMAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone.
+    pub(crate) static VIEW_REMAP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`VIEW_REMAP`].
+pub fn set_view_remap(on: bool) {
+    VIEW_REMAP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`VIEW_REMAP`].
+pub fn view_remap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = VIEW_REMAP_HERE.get() {
+        return on;
+    }
+    VIEW_REMAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
 ///
 /// A buffer a shader picks from the heap by an index it computes is read as raw bytes whatever
@@ -233,6 +267,9 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Of those, the program's own (the first ones; ours follow): the bound of
+    /// `VICTORY_LDS_BOUNDS=1`.
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -286,6 +323,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,
@@ -490,7 +528,24 @@ impl Shader {
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let index = if !sampler && !bounded && view_remap() {
+            // The host slot of view index `index` ([`SLOT_VIEW_MAP`]): the map holds a slot of
+            // the host's heap for every index, the null slot for those that have none.
+            let i32t = self.t.i32;
+            let last = self.m.i32(VIEW_MAP_COUNT - 1);
+            let at = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.m.tag(at, super::bitcode::Tag::Clamp);
+            let two = self.m.i32(2);
+            let byte = self.m.bin(block, super::bitcode::Bin::Shl, at, two);
+            let h = self.root_srv_handle(SLOT_VIEW_MAP);
+            let iu = self.m.undef(i32t);
+            let mask = self.m.i8(1);
+            let align = self.m.i32(4);
+            let res_ret = self.t.res_ret;
+            let r = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h, byte, iu, mask, align]);
+            let f = self.m.extract(block, r, 0);
+            self.m.cast(block, super::bitcode::Cast::Bitcast, f, i32t)
+        } else if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);

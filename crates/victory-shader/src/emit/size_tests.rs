@@ -369,3 +369,73 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
 }
+
+/// With the view map on (`set_view_remap`, the host's `VICTORY_VIEW_REMAP`),
+/// every view index goes through the map at `SLOT_VIEW_MAP`: a buffer picked
+/// from the heap is read at the host slot the map names for its index (a
+/// title slot past a capped host heap), and a table's entry likewise.
+#[test]
+fn a_picked_view_is_read_at_the_slot_the_view_map_names() {
+    use super::host::{Dispatch, Host, Root};
+    use windows::Win32::Graphics::Direct3D12::*;
+    let pick = [
+        0xBE86_0301u32, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE8C_03FF, // s_mov_b32 s12, 32 (view index 1)
+        32,
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s12
+        0x1800_0000,
+        0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+        0x8002_0500,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+        0xBE84_0380, // s_mov_b32 s4, 0
+    ];
+    let words = [TABLE, &pick, STORE].concat();
+    super::shader::VIEW_REMAP_HERE.set(Some(true));
+    let shader = build(&words, (8, 0)).expect("translates");
+    super::shader::VIEW_REMAP_HERE.set(None);
+    assert!(shader.root_srvs.contains(&super::SLOT_VIEW_MAP), "{:?}", shader.root_srvs);
+    let unmapped = build(&words, (8, 0)).expect("translates");
+    assert!(!unmapped.root_srvs.contains(&super::SLOT_VIEW_MAP), "off by default");
+    let (title, mapped, texel) = ([1u32, 2, 3, 4], [5u32, 6, 7, 8], [[0.0f32; 4]; 1]);
+    let raw = |data| View::Buffer { data, stride: Stride::Raw };
+    let other = || View::Texture(1, 1, &texel);
+    // Heap slots: index 1's own at 1, the slot the map gives it at 5; the
+    // table's UAV (index 2) maps to its own slot; index 7 is the map's null.
+    let views = [other(), raw(&title), View::RawUav(2), other(), other(), raw(&mapped), other(), other()];
+    let map: Vec<u32> = vec![0, 5, 2, 3, 4, 7, 7, 7];
+    let samplers = [D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match Host::new(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let words = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud)), (1, Root::View { srv: true, data: map.clone() })],
+                    views: &views,
+                    samplers: &samplers,
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(words[0][..2], [0, 6], "{label}: index 1 read at slot 5");
+    }
+}

@@ -1866,12 +1866,24 @@ impl Staging {
         });
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
+            if crate::texfix::no_wait_fallback() {
+                crate::descriptor::host::read_all(self.memory as u64);
+            }
             size
         } else if last.hash.is_none() && fill_unlocked() {
             self.fill(last, size)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
+            // Nothing taken (a page missing): the slots of placed textures
+            // in that memory are looked at again by the next pass, which
+            // uploads them once the page is back; a slot picked by index has
+            // no next refresh (`VICTORY_NO_WAIT_FALLBACK=1`, `crate::texfix`;
+            // bounded as the short fillings are).
+            if crate::texfix::no_wait_fallback() {
+                crate::texfix::NO_WAIT_DUE.fetch_add(1, Relaxed);
+                crate::descriptor::host::read_short(self.memory as u64);
+            }
             0
         }
     }
@@ -2087,6 +2099,94 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
     u64::from_le_bytes(first) | 1
+}
+
+/// [`fingerprint`] of `[at, at + len)` with title memory `ranges`
+/// (address, bytes; each read whole, at most 64 KiB) hashed after it, never
+/// 0: the looks again with every mip read (`crate::texfix`,
+/// `VICTORY_HEAP_RECHECK_MIPS=1`, `VICTORY_RECHECK_PARTLY=1`). Read through
+/// the kernel, so pages not there count as zeros.
+pub(crate) fn fingerprint_with(at: u64, len: u64, ranges: &[(u64, u64)]) -> u64 {
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut print = u128::from(fingerprint(at, len));
+    if ranges.is_empty() {
+        return print as u64;
+    }
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        for &(from, bytes) in ranges {
+            let bytes = bytes.min(64 << 10) as usize;
+            read.clear();
+            read.resize(bytes, 0);
+            crate::host::copy_mapped(read.as_mut_ptr(), from as *const u8, bytes, false);
+            print = print.rotate_left(29) ^ digest(&read).0;
+        }
+    });
+    (print as u64 ^ (print >> 64) as u64) | 1
+}
+
+/// The first `window` bytes of each level of each slice of title texture
+/// `resource` (the levels in the mip tail at their places in the tail
+/// block), as title memory ranges (address, bytes) inside
+/// `[at, at + len)`, at most `most`, spread over the slices when there are
+/// more, in order, ranges that touch joined. A texture streams in whole
+/// levels, and the three windows of [`fingerprint`] never see a level 1 to
+/// 3 that arrives alone (after fxceless 262625e33, fork PR #559, as
+/// Xeltax/VIcky ported it for `VICTORY_HEAP_RECHECK_MIPS`).
+pub(crate) fn level_samples(resource: This, at: u64, len: u64, window: u64, most: usize) -> Vec<(u64, u64)> {
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return Vec::new();
+    };
+    let Some(texture) = crate::resource::texture_layout(&desc) else {
+        return Vec::new();
+    };
+    let layout = &texture.planes[0].layout;
+    let base = memory as u64;
+    level_ranges(layout, window, most)
+        .into_iter()
+        .filter_map(|(offset, bytes)| {
+            let from = (base + offset).max(at);
+            let to = (base + offset + bytes).min(at + len);
+            (to > from).then_some((from, to - from))
+        })
+        .collect()
+}
+
+/// [`level_samples`] in offsets of `layout`'s memory.
+pub(crate) fn level_ranges(layout: &victory_formats::texture::Layout, window: u64, most: usize) -> Vec<(u64, u64)> {
+    if layout.slice_size == 0 || window == 0 || most == 0 {
+        return Vec::new();
+    }
+    let mut starts: Vec<u64> = layout
+        .mips
+        .iter()
+        .map(|m| m.tail.map_or(m.offset, |t| u64::from(t.offset)))
+        .chain([0])
+        .filter(|&offset| offset < layout.slice_size)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let per = starts.len();
+    let total = per * layout.slices as usize;
+    let picked = total.min(most);
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(picked);
+    for i in 0..picked {
+        let g = if total > most { i * total / most } else { i };
+        let (slice, r) = (g / per, g % per);
+        let (from, to) = (starts[r], starts.get(r + 1).copied().unwrap_or(layout.slice_size));
+        let offset = slice as u64 * layout.slice_size + from;
+        let bytes = window.min(to - from).min(layout.size.saturating_sub(offset));
+        if bytes == 0 {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if offset <= last.0 + last.1 => last.1 = last.1.max(offset + bytes - last.0),
+            _ => out.push((offset, bytes)),
+        }
+    }
+    out
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -2527,6 +2627,53 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod level_ranges_tests {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    fn layout(w: u32, h: u32, depth: u32, mips: u32, swizzle: Swizzle) -> Layout {
+        Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth,
+            mips,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle,
+        })
+        .unwrap()
+    }
+
+    /// One range at the start of every level (`VICTORY_HEAP_RECHECK_MIPS`):
+    /// in order, apart, inside the texture, at most `most` and `window`
+    /// bytes each before joining; with more levels over the slices than
+    /// `most`, spread over the slices.
+    #[test]
+    fn level_ranges_are_ordered_bounded_and_spread() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D] {
+            for (w, h, depth, mips) in [(4096, 4096, 1, 13), (1024, 256, 6, 9), (4, 4, 1, 1)] {
+                let l = layout(w, h, depth, mips, swizzle);
+                for (window, most) in [(1024u64, 64usize), (256, 4)] {
+                    let r = super::level_ranges(&l, window, most);
+                    assert!(!r.is_empty() && r.len() <= most);
+                    assert!(r.iter().map(|x| x.1).sum::<u64>() <= window * most as u64);
+                    for pair in r.windows(2) {
+                        assert!(pair[0].0 + pair[0].1 < pair[1].0, "{r:x?}");
+                    }
+                    let last = r[r.len() - 1];
+                    assert!(last.1 > 0 && last.0 + last.1 <= l.size);
+                }
+            }
+        }
+        let l = layout(256, 256, 64, 7, Swizzle::SW_64KB_D);
+        let r = super::level_ranges(&l, 512, 16);
+        assert_eq!(r[0].0 / l.slice_size, 0);
+        assert!(r[r.len() - 1].0 / l.slice_size >= 56, "{r:x?}");
+    }
 }
 
 #[cfg(test)]

@@ -42,12 +42,12 @@ changed between two test runs. Kemerd's README, with the upstream one under it, 
 Tested on one PC: Windows 11, Ryzen 9 3900X, 32 GB RAM, **GeForce RTX 3070 8 GB** (Resizable BAR on, driver
 621.40); the title's Xbox Series build v1.0.2.1, Series S profile, 1920x1080 output, the title's own upscaler, no
 DLSS and no frame generation. Frame rates are the layer's own count, in game, driving in the city; the latest
-build here is r21.
+build here is r24.
 
 | | |
 |---|---|
-| City driving, 6,000 to 9,000 draws a frame | 13.8-15.4 frames a second (65-72 ms a frame) |
-| Whole runs in game, about 5 minutes | about 14 frames a second |
+| City driving, 6,000 to 9,000 draws a frame | 15.5-16.7 frames a second (60-65 ms a frame); about 21 in a shop interior |
+| Whole runs in game, about 5 minutes | 14.7 frames a second at 9,300 draws a frame on average (busy city) |
 | Video memory | about 7.2 GB in use against a budget of 7.0-7.1 GB (a little over at times; render targets are kept on the card, textures go first); textures arrive within 16 frames of the title writing them, the upload queue peaks around 500 |
 | Textures held back or shown wrong | none held for room; about 90 slots a second still show another texture for a moment |
 | System memory shared with the card | 4.5-5 GB (the layer's own host copies of title buffers) |
@@ -58,7 +58,8 @@ build here is r21.
 What is known to be wrong (details under [Known problems](#known-problems)):
 
 - **Lime-green vehicle paint** now and then; the cause is not found yet.
-- **Shade too dark** and **single lamps too bright at night**: the title's ray-traced light does not run here.
+- **Shade too dark**, **interiors lit flat** (white patches on some floors) and **single lamps too bright at night**:
+  the title's ray-traced light does not run here, and the stand-in for it is still rough.
 - **Purple or pink road markings and blank signs** for a moment during heavy streaming.
 - **Bound by the CPU**: about 40 ms a frame preparing and sending the title's work; the card waits only 1.5 ms.
 - **NVIDIA's view heap is smaller than the title's** (1,000,000 against 1,245,184 slots); a fix is being tested.
@@ -168,7 +169,8 @@ draws a frame. Scenes are not the same from run to run, so differences under abo
 | r18 | ReBAR flicker fix | 13.8 fps, preparing 37.3 ms | 6-7.5k: 12.6, 7.5-9k: 11.3, 9-10.5k: 10.6 |
 | r19 | the full CPU, GPU-sync and port set | 13.95 fps at 8,252 draws | 4.5-6k: 16.9, 7.5-9k: 13.1, 9-10.5k: 12.7 |
 | r20 | decal shader translation, no ceiling | 13.8 fps at 7,581 draws | 6-7.5k: 14.4, 7.5-9k: 12.7, 9-10.5k: 12.1 |
-| **r21** | **texture memory set** | **14.2 fps at 8,345 draws** | **6-7.5k: 15.4, 7.5-9k: 13.8, 9-10.5k: 13.2** |
+| r21 | texture memory set | 14.2 fps at 8,345 draws | 6-7.5k: 15.4, 7.5-9k: 13.8, 9-10.5k: 13.2 |
+| **r24** | **texture correctness ports, per-draw fast paths, thread priorities** | **14.7 fps at 9,296 draws** | **6-7.5k: 16.7, 7.5-9k: 15.5, 9-10.5k: 13.3** |
 
 From r19 on, the card waits on us for only about 1.5 ms a frame (it was 14 ms): the title's graphics take about 45
 ms of card time, and the frame is bound by the CPU side, about 40 ms a frame in the thread that prepares and

@@ -251,6 +251,105 @@ impl Drop for Asking {
     }
 }
 
+/// Whether a submission's askings ([`ask_ahead`], [`ask_rest`]) hold only
+/// the pages they ask about ([`Askings`]): `VICTORY_ASK_HOLD_PAGES=1`. Off by
+/// default here: they hold all memory, as before. (Ported from
+/// trustno1-coder/VIctory-NVIDIA pull request #697 by 0xkn0wh3r3, open, where
+/// it is on by default and `VICTORY_ASK_HOLD_ALL=1` undoes it.)
+///
+/// Holding all memory, each waited for every other asking to end and made
+/// every other wait for it: the descriptor heaps' thread, which holds a
+/// heap's pages through its asking and through guarding them again, began
+/// its round just before the submission's asking (the log of 2026-11-28:
+/// 5.1-6.4 ms of its asking a frame, in some 16 rounds), and texture
+/// refreshes on the helpers ask too. Neither asks about the submission's
+/// pages more often than before: only about others, at the same time.
+fn hold_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_ASK_HOLD_PAGES").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_ASK_HOLD_PAGES=1: a submission's write-watch askings hold only the pages they ask about");
+        }
+        on
+    })
+}
+
+/// Since the last [`ask_line`]: a submission's askings that held only their
+/// pages ([`hold_pages`]), and the page ranges they held.
+static PAGE_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Page ranges held in [`ASKING`] together until dropped: all of them or
+/// none, so that two threads that each hold several never wait for each
+/// other in a circle.
+struct Askings(Vec<(usize, usize)>);
+
+impl Askings {
+    /// `ranges`: page ranges in order, none touching another ([`merged`]).
+    fn hold(ranges: Vec<(usize, usize)>) -> Askings {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+            held = waited(0, || {
+                let mut held = held;
+                while held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&ranges);
+        Askings(ranges)
+    }
+
+    /// Those of `ranges` (in order, none touching another) if
+    /// [`hold_pages`], else all memory.
+    fn hold_or_all(ranges: Vec<(usize, usize)>) -> Result<Askings, Asking> {
+        if hold_pages() {
+            PAGE_HOLDS[0].fetch_add(1, Ordering::Relaxed);
+            PAGE_HOLDS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            Ok(Askings::hold(ranges))
+        } else {
+            Err(Asking::hold_all())
+        }
+    }
+}
+
+impl Drop for Askings {
+    fn drop(&mut self) {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for range in &self.0 {
+            if let Some(i) = held.iter().position(|r| r == range) {
+                held.swap_remove(i);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
+/// Whether `[a, b)` overlaps one of `ranges` (in order, none touching
+/// another).
+fn overlaps(ranges: &[(usize, usize)], a: usize, b: usize) -> bool {
+    // The first that ends after `a`: it overlaps if it begins before `b`.
+    let i = ranges.partition_point(|&(_, end)| end <= a);
+    ranges.get(i).is_some_and(|&(start, _)| start < b)
+}
+
+/// `ranges` in order, those that overlap or touch made one, empty ones
+/// left out.
+fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -349,8 +448,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().kept {
         return;
     }
-    let _all = Asking::hold_all();
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    // The runs asked about: pieces close together, with the pages between
+    // them, which the kernel's asking walks and resets too.
+    let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -363,8 +463,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        runs.push((i, k, first, last));
         i = k;
+    }
+    // Those pages held ([`hold_pages`]) until the answers are in the journal.
+    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for &(i, k, ..) in &runs {
+        ask_run(&pieces[i..k], &mut asked, &mut written);
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -579,10 +685,18 @@ pub(crate) fn ask_line(frames: f64) {
     let total = ASK_ONCE[1].swap(0, Ordering::Relaxed);
     let kernel_calls = ASK_ONCE[2].swap(0, Ordering::Relaxed);
     let kernel = ASK_ONCE[3].swap(0, Ordering::Relaxed);
+    let [holds, held] = [0, 1].map(|i| PAGE_HOLDS[i].swap(0, Ordering::Relaxed));
     if calls == 0 {
         return;
     }
     let frames = frames.max(1.0);
+    if hold_pages() {
+        tracing::info!(
+            "submission askings holding only their pages (VICTORY_ASK_HOLD_PAGES=1), per frame: {:.0}, {:.0} page ranges held",
+            holds as f64 / frames,
+            held as f64 / frames
+        );
+    }
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     tracing::info!(
         "asking once per submission, per frame: {:.0} askings in {:.2} ms, of which {:.2} ms in {:.0} kernel calls and {:.2} ms elsewhere (the ranges held, the journal's locks, noting the answer)",
@@ -597,16 +711,61 @@ pub(crate) fn ask_line(frames: f64) {
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
-    let _all = Asking::hold_all();
-    let mut ahead = {
-        let mut j = journal_mut();
-        std::mem::take(&mut j.ahead)
-    };
+    if !hold_pages() {
+        return ask_rest_all(ranges);
+    }
+    // (Read, not taken: holding only its own pages ([`hold_pages`]), this
+    // asking lets other threads ask meanwhile, and the journal goes on
+    // answering them for what `ask_ahead` asked.)
+    let mut ahead = journal().ahead.clone();
+    // The ranges it asks about: those `ask_ahead` left, held until the
+    // answers are in the journal.
+    let alone: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(start, end)| start < end && !published(start, end))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !ahead.iter().any(|&(a, b)| a <= first && last <= b))
+        .collect();
+    let _held = Askings::hold_or_all(merged(alone.clone()));
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    // (Those held, and no others: a range's bits found since are no reason
+    // to ask about a range not held.)
+    let mut written = Vec::new();
+    for (first, last) in alone {
+        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+            && let Some(pages) = kernel_written(first, last)
+        {
+            written.extend(pages);
+            ahead.push((first, last));
+        }
+    }
+    note_hot(&written);
+    let mut j = journal_mut();
+    // A number of its own, and the one this asking stands under: between
+    // the two parts another thread may have asked about a range of the
+    // second, copied it, and the title written it since. Under the first
+    // part's number that write was older than the copy, and never copied.
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    j.kept = !ahead.is_empty();
+    j.ahead = ahead;
+}
+
+/// [`ask_rest`] holding all memory, as before `VICTORY_ASK_HOLD_PAGES`
+/// (the default): the journal's `ahead` taken out while it asks.
+fn ask_rest_all(ranges: &[(usize, usize)]) {
+    let _all = Asking::hold_all();
+    let mut ahead = {
+        let mut j = journal_mut();
+        std::mem::take(&mut j.ahead)
+    };
     let mut written = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
@@ -622,10 +781,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     }
     note_hot(&written);
     let mut j = journal_mut();
-    // A number of its own, and the one this asking stands under: between
-    // the two parts another thread may have asked about a range of the
-    // second, copied it, and the title written it since. Under the first
-    // part's number that write was older than the copy, and never copied.
+    // (A number of its own: see [`ask_rest`].)
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
@@ -3096,6 +3252,74 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
 }
 
+/// Whether a write through one address of physical pages the title shows
+/// at other addresses too makes the placed textures at those others due
+/// again (`VICTORY_ALIAS_TEXTURES=1`; off by default: only the address
+/// written, as before). From crossducking/RAZDA4A-XEN 75333d7b: the title
+/// streams textures into memory through a temporary second view of the
+/// pages, and the placed texture at the lasting view was never told, so
+/// sand, asphalt and vehicle parts stayed black for 500-3,800 frames.
+/// Covers DirectStorage reads to plain addresses ([`written_at_aliases`]),
+/// views mapped over pages shown elsewhere ([`views_mapped`]) and views
+/// unmapped or remapped ([`title_memory_changed`]).
+pub(crate) fn alias_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TEXTURES").is_some_and(|v| v == "1"))
+}
+
+/// [`alias_textures`]: times other addresses of written, mapped or changed
+/// pages were told to the placed textures, and the 64 KiB pages told;
+/// since the start.
+pub(crate) static ALIAS_TEXTURES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Runs of consecutive 64 KiB pages (`pages` sorted, deduplicated), as
+/// `(start, bytes)`.
+fn page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &page in pages {
+        match runs.last_mut() {
+            Some((start, bytes)) if *start + *bytes == page => *bytes += BLOCK,
+            _ => runs.push((page, BLOCK)),
+        }
+    }
+    runs
+}
+
+/// The placed textures at the other addresses of the pages of
+/// `[at, at + len)` that the title shows elsewhere too are told those
+/// pages changed ([`alias_textures`]; `crate::descriptor::host::remapped`).
+fn tell_aliases(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if len == 0 || !alias_textures() {
+        return;
+    }
+    let mut pages: Vec<usize> = crate::inplace::shown_elsewhere(at & !(BLOCK - 1), at.saturating_add(len))
+        .into_iter()
+        .flat_map(|(_, others)| others)
+        .map(|page| page & !(BLOCK - 1))
+        .collect();
+    if pages.is_empty() {
+        return;
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    ALIAS_TEXTURES[0].fetch_add(1, Relaxed);
+    ALIAS_TEXTURES[1].fetch_add(pages.len() as u64, Relaxed);
+    for (start, bytes) in page_runs(&pages) {
+        crate::descriptor::host::remapped(start, bytes);
+    }
+}
+
+/// The runtime wrote title memory `[at, at + len)` through the kernel (a
+/// DirectStorage read to a plain address, the bytes there now): the placed
+/// textures at the other addresses of those pages are told too
+/// (`VICTORY_ALIAS_TEXTURES=1`; nothing otherwise). The address written
+/// itself is told by the caller (`kernel_will_write` or
+/// `title_memory_written`).
+pub fn written_at_aliases(at: usize, len: usize) {
+    tell_aliases(at, len);
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
@@ -3244,6 +3468,19 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    // Bytes shown at several views now: the placed textures at every one of
+    // them are told (`VICTORY_ALIAS_TEXTURES=1`), the bytes a temporary view
+    // wrote included.
+    if alias_textures() {
+        let ranges = crate::inplace::views_of_section(section, offset, len);
+        if ranges.len() >= 2 {
+            ALIAS_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for &(at, n) in &ranges {
+                ALIAS_TEXTURES[1].fetch_add(n.div_ceil(BLOCK) as u64, std::sync::atomic::Ordering::Relaxed);
+                crate::descriptor::host::remapped(at, n);
+            }
+        }
+    }
     if !view_guard() {
         return;
     }
@@ -3596,6 +3833,10 @@ fn title_memory_changed(at: usize, len: usize) -> GuardsAlone {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
+    // And so may one at another view of the same pages, which keeps what a
+    // view going now wrote (`VICTORY_ALIAS_TEXTURES=1`): told before the
+    // views are forgotten, after which nothing says where else they show.
+    tell_aliases(at, len);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
@@ -3952,6 +4193,16 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+
+    /// The other addresses of written pages are told as runs of
+    /// consecutive pages (`VICTORY_ALIAS_TEXTURES`).
+    #[test]
+    fn alias_pages_are_told_in_runs() {
+        let b = BLOCK;
+        assert!(page_runs(&[]).is_empty());
+        assert_eq!(page_runs(&[10 * b]), [(10 * b, b)]);
+        assert_eq!(page_runs(&[10 * b, 11 * b, 12 * b, 20 * b, 22 * b, 23 * b]), [(10 * b, 3 * b), (20 * b, b), (22 * b, 2 * b)]);
     }
 }
 
@@ -6249,5 +6500,53 @@ mod port_guard_tests {
         assert!(super::published(at, end));
         super::title_memory_unmapping(at, BLOCKS * PAGE);
         super::PORT_GUARD_IN_TEST.set(false);
+    }
+}
+
+#[cfg(test)]
+mod ask_holds {
+    use super::{Askings, merged, overlaps};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::time::Duration;
+
+    #[test]
+    fn ranges_are_merged_in_order_and_told_apart() {
+        assert_eq!(merged(vec![(9, 12), (1, 3), (3, 5), (4, 4), (11, 20), (30, 31)]), [(1, 5), (9, 20), (30, 31)]);
+        assert!(merged(vec![(5, 5)]).is_empty());
+        let held = [(1, 5), (9, 20), (30, 31)];
+        assert!(overlaps(&held, 0, 2));
+        assert!(overlaps(&held, 4, 9));
+        assert!(!overlaps(&held, 5, 9), "touching is not overlapping");
+        assert!(!overlaps(&held, 20, 30));
+        assert!(overlaps(&held, 19, 21));
+        assert!(overlaps(&held, 0, usize::MAX));
+        assert!(!overlaps(&held, 31, usize::MAX));
+        assert!(!overlaps(&[], 0, usize::MAX));
+    }
+
+    /// Pages held by one asking hold up an asking of any of them, and of no
+    /// other page; several are taken all at once.
+    #[test]
+    fn an_asking_waits_only_for_the_pages_it_asks_about() {
+        // Far above any page the other tests' memory has.
+        const AT: usize = usize::MAX / 2;
+        let held = Askings::hold(vec![(AT, AT + 4), (AT + 10, AT + 12)]);
+        // Other pages: at once.
+        drop(Askings::hold(vec![(AT + 4, AT + 10), (AT + 12, AT + 20)]));
+        drop(super::Asking::hold(AT + 5, AT + 6));
+        // One page in common: not before the first lets go.
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _second = Askings::hold(vec![(AT + 6, AT + 8), (AT + 11, AT + 13)]);
+                done.store(true, SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!done.load(SeqCst), "an asking of a held page went ahead");
+            drop(held);
+        });
+        assert!(done.load(SeqCst));
+        // And all of them are let go.
+        drop(Askings::hold(vec![(AT, AT + 20)]));
     }
 }

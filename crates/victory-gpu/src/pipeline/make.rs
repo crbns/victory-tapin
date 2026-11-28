@@ -310,7 +310,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 
 /// The programs of the first scene's producers, by the hashes of the title's
 /// own containers (`Shader::is` also matches them when made from pieces).
-const SCENE_INPUT: [&str; 12] = [
+const SCENE_INPUT: [&str; 13] = [
     "970c4fbb3b017c0e",
     "068c90badc86f1fd",
     "e4a7e088c7780ce8",
@@ -327,7 +327,17 @@ const SCENE_INPUT: [&str; 12] = [
     "477b52e73ddeb6f2",
     "8b437ab61d8008fe",
     "17af85f170e66f30",
+    // The compute program that builds the heads' blend-shape map, which the
+    // title dispatches once: a dispatch dropped while its pipeline was still
+    // being made left the faces without their skin, eyes and teeth floating
+    // for the session (tn1 #586 on an RTX 3070; trustno1-coder/VIctory-NVIDIA
+    // pull request #703, from TaynanGT/Vice-Tay#372 and
+    // avatarmanz/VIctory-7900XTX#166).
+    HEAD_BLEND_SHAPE_MAP,
 ];
+
+/// The compute program that builds the heads' blend-shape map ([`SCENE_INPUT`]).
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
@@ -1321,6 +1331,14 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heads' blend-shape map is made when the title creates its
+    /// pipeline (tn1 pull request #703).
+    #[test]
+    fn the_head_blend_shape_map_is_a_scene_input() {
+        assert!(SCENE_INPUT.contains(&HEAD_BLEND_SHAPE_MAP));
+        assert_eq!(HEAD_BLEND_SHAPE_MAP.len(), 16);
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

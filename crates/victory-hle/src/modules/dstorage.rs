@@ -629,18 +629,75 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let number = |name: &str| std::env::var(name).ok();
+        let (workers, priority) = worker_settings(
+            number("VICTORY_DS_WORKERS").as_deref(),
+            number("VICTORY_DS_PRIORITY").as_deref(),
+            processors,
+        );
+        static LOWERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            if unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0 {
+                                LOWERED.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            processors,
+            priority,
+            "dstorage: workers (VICTORY_DS_WORKERS, VICTORY_DS_PRIORITY)"
+        );
+        if priority != 0 {
+            // (the workers set their priority as they start: told once they have)
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                tracing::info!(
+                    set = LOWERED.load(Ordering::Relaxed),
+                    workers = started,
+                    priority,
+                    "dstorage: workers given their priority (VICTORY_DS_PRIORITY)"
+                );
+            });
+        }
     });
     Some(scheduler)
+}
+
+/// The DirectStorage workers' count and thread priority, from `VICTORY_DS_WORKERS` and
+/// `VICTORY_DS_PRIORITY` (ported from trustno1-coder/VIctory-NVIDIA 64d4931b, foxhound
+/// 0.2.0-pre.4, whose switches are `VICTORY_DSTORAGE_*` and whose priority default is -1).
+/// Unset: as many workers as processors at normal priority, as before. A count of 1 or
+/// more: that many (at most 4 per processor). A priority of -2..=2 (Windows'
+/// `THREAD_PRIORITY_LOWEST` .. `_HIGHEST`; -1 is below normal): that one.
+///
+/// Why lower: while a scene streams in, all workers unpack at once. In a crowded cutscene
+/// foxhound measured 16 workers of 10 ms a frame each beside the frame's 8 listing threads
+/// of 20 ms, and the threads a frame waits for stood "woken, not running yet" for 9.5 ms
+/// of each frame's chain. Below them in priority the workers take the processors nobody of
+/// the frame wants; the process runs above normal, so they still come before other
+/// programs' threads.
+fn worker_settings(workers: Option<&str>, priority: Option<&str>, processors: usize) -> (usize, i32) {
+    let parse = |v: Option<&str>| v.and_then(|v| v.trim().parse::<i32>().ok());
+    let workers = match parse(workers) {
+        Some(n) if n > 0 => (n as usize).min(4 * processors.max(1)),
+        _ => processors,
+    };
+    let priority = parse(priority).map_or(0, |p| p.clamp(-2, 2));
+    (workers, priority)
 }
 
 impl Scheduler {
@@ -1506,6 +1563,20 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// The title addresses request `request` writes, as (address, bytes), for
+/// `VICTORY_DS_HOLD` (Xeltax/VIcky): its destination for a plain address
+/// (at most `size` bytes), or every address that shows its destination
+/// pages now for a page destination (`xmem::shown_at`; the list as it is,
+/// not waited for).
+fn pending_ranges(request: &Request, size: usize) -> Vec<(usize, usize)> {
+    if request.options & PAGE_DESTINATION == 0 {
+        return vec![(request.destination as usize, size)];
+    }
+    let offset = (request.page_offset & 0xffff) as usize;
+    let pages = read_list(request.destination.cast(), offset, size);
+    super::xmem::shown_at(&pages, offset, size)
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1531,6 +1602,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    // Noted as writing its destination until it is done and the GPU side
+    // was told (`VICTORY_DS_HOLD=1`): a texture picked by index there waits
+    // for the bytes instead of being uploaded with the pages' old ones.
+    let _pending = victory_gpu::ds_hold().then(|| pending_ranges(request, size)).and_then(|ranges| {
+        victory_gpu::title_memory_write_pending(&ranges)
+    });
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
@@ -1630,10 +1707,26 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// The tables VIctory ships with; with `VICTORY_BCPACK_FIXES=1` (off by
+/// default: the decoder as before) the three decoder fixes of other trees,
+/// as ported by Xeltax/VIcky (`Tables::parse_with`): the first BC7
+/// dictionary entry keeps its first index (fxceless cd4402f405, fork PR
+/// #374), a lane that has finished leaves the bytes after it to its peers
+/// (Marvisak PR #2648), and a refill split by a fragment's end is kept
+/// (Marvisak PR #2649). Each is deterministic: the same stream decodes the
+/// same in every run. Counted on the "texture correctness" line
+/// (`victory_gpu` `texfix`).
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let fixes = std::env::var_os("VICTORY_BCPACK_FIXES").is_some_and(|v| v == "1");
+    if fixes {
+        tracing::info!(
+            "dstorage: BCPack decodes with the fixes: the first BC7 dictionary entry keeps its first index (cd4402f405), \
+             finished lanes leave their peers' bytes (Marvisak PR #2648), a split refill is kept (PR #2649) \
+             (VICTORY_BCPACK_FIXES=1)"
+        );
+    }
+    Tables::builtin_with(fixes).map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1751,6 +1844,9 @@ fn into_destination(
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
+        // And the placed textures at other addresses of the same pages
+        // (`VICTORY_ALIAS_TEXTURES=1`; crossducking/RAZDA4A-XEN 75333d7b).
+        victory_gpu::kernel_wrote_aliases(request.destination as usize, len);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -1905,6 +2001,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn workers_and_priority_are_as_before_unless_asked() {
+        assert_eq!(worker_settings(None, None, 24), (24, 0));
+        assert_eq!(worker_settings(Some(""), Some(" "), 24), (24, 0));
+        assert_eq!(worker_settings(Some("0"), Some("x"), 24), (24, 0));
+        assert_eq!(worker_settings(Some(" 8 "), Some("-1"), 24), (8, -1));
+        assert_eq!(worker_settings(Some("1000"), Some("-9"), 24), (96, -2));
+        assert_eq!(worker_settings(Some("-3"), Some("5"), 12), (12, 2));
+    }
     use crate::modules::xgameruntime::method;
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {

@@ -85,6 +85,9 @@ fn build() -> [u8; 32] {
             "VICTORY_MINMAX_EXACT",
             "VICTORY_MASK_PHI_SAME",
             "VICTORY_EXCHANGE_JOIN",
+            // tn1 64d4931b's LDS switches (`victory_shader::emit::lower`).
+            "VICTORY_LDS_LOOP_ATOMICS",
+            "VICTORY_LDS_BOUNDS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -111,6 +114,12 @@ fn build() -> [u8; 32] {
     hash.update(fixed);
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
+    }
+    // Whether shaders read view-heap slots through the view map
+    // (`VICTORY_VIEW_REMAP`, decided by `probe_view_limit` above): only while
+    // it is on, so that the translations cached without it are still served.
+    if victory_shader::emit::view_remap() {
+        hash.update(b"VICTORY_VIEW_REMAP=1");
     }
     *hash.finalize().as_bytes()
 }

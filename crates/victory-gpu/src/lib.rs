@@ -128,6 +128,10 @@ mod watch;
 mod texback;
 #[cfg(windows)]
 mod texstats;
+#[cfg(windows)]
+mod texfix;
+#[cfg(windows)]
+pub use texfix::{PendingWrite, ds_hold, title_memory_write_pending};
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -160,4 +164,5 @@ pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
     title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+    written_at_aliases as kernel_wrote_aliases,
 };

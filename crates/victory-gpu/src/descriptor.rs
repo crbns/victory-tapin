@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+pub(crate) mod capprobe;
+pub(crate) mod remap;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -204,6 +206,9 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    if capprobe::on() && !heap.samplers() {
+        capprobe::by_call(index, handle);
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -475,6 +480,16 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
+        if capprobe::on() && !heap.samplers() {
+            capprobe::changed(start, step, &taken);
+            capprobe::line(host.view_map_counts());
+        }
+        host.view_map_check();
+        host.view_map_timing();
+        // View map: title slots refused a pool slot that may get one now.
+        for index in host.view_map_retry() {
+            host.mirror(index, start + u64::from(index) * step, false);
+        }
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
             let mut page = range_from & !(crate::watch::PAGE - 1);

@@ -249,6 +249,12 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their descriptor tables' slots are free again, as
+        // in `submit_cut` (which does this after the same call, for the
+        // same reason: the lists are not detached here, so nothing else
+        // gives their fresh tables' dynamic slots back before the title
+        // resets them).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -1088,6 +1094,17 @@ extern "system" fn present(
                     off,
                     exports,
                     "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+                );
+            }
+            // tn1 64d4931b's LDS switches, while one is on.
+            let [(bounds, bounded), (loops, unmet)] = victory_shader::emit::lds_switch_counts();
+            if bounds || loops {
+                tracing::info!(
+                    bounds,
+                    bounded,
+                    loops,
+                    unmet,
+                    "LDS in the programs translated so far: accesses given the console's bounds (VICTORY_LDS_BOUNDS=1), atomics in loops left without a meeting of the host waves (VICTORY_LDS_LOOP_ATOMICS=1)"
                 );
             }
         }

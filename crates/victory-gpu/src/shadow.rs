@@ -3797,9 +3797,57 @@ fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
     (lo, hi)
 }
 
+/// Where thread `i` of `threads` starts comparing offsets `[from, to)` of a
+/// copy of memory from `start` on ([`Shadow::differing`]): at the piece
+/// boundary (a multiple of 64 KiB of title memory) at or below its even
+/// share, never below `from`; thread 0 starts at `from` and the end is `to`.
+///
+/// The boundary below a share can lie before offset 0 of the copy (a copy
+/// that does not start on a piece boundary, compared from near its start):
+/// the subtraction saturates there. Wrapping instead made thread 0 start
+/// past the end, so it compared nothing and the GPU's writes in the first
+/// piece never reached title memory (the same fix as fxceless #1407).
+fn piece_cut(start: usize, from: usize, to: usize, threads: usize, i: usize) -> usize {
+    if i == 0 {
+        return from;
+    }
+    if i >= threads {
+        return to;
+    }
+    let at = from + (to - from) / threads * i;
+    at.saturating_sub((start + at) % PIECE).clamp(from, to)
+}
+
 #[cfg(test)]
 mod piece_tests {
-    use super::{PIECE, piece_at, pieces_of};
+    use super::{PIECE, piece_at, piece_cut, pieces_of};
+
+    /// The threads' parts cover `[from, to)` in order without gaps, every
+    /// cut inside is a piece boundary, and the first part starts at `from`
+    /// even when the copy and the range do not start on a boundary (the
+    /// first part used to be empty then).
+    #[test]
+    fn copy_back_cuts_cover_the_range_from_its_first_piece() {
+        for start in [0usize, 1, 4096, PIECE - 16, PIECE, 0xd_b790_df00] {
+            for (from, to) in [(0usize, 64 << 20), (16, 48 << 20), (PIECE - 4, (40 << 20) + 3), (12345, 129 << 20)] {
+                for threads in [1usize, 2, 3, 8] {
+                    let cuts: Vec<usize> = (0..=threads).map(|i| piece_cut(start, from, to, threads, i)).collect();
+                    assert_eq!(cuts[0], from, "{start} {from} {to} {threads}");
+                    assert_eq!(cuts[threads], to);
+                    for pair in cuts.windows(2) {
+                        assert!(pair[0] <= pair[1], "{start} {from} {to} {threads}: {cuts:?}");
+                    }
+                    for &cut in &cuts[1..threads] {
+                        assert!(cut == from || (start + cut) % PIECE == 0, "{start} {from} {to} {threads}: {cut}");
+                    }
+                }
+            }
+        }
+        // The case that wrapped: a copy 16 bytes before a boundary,
+        // compared from offset 0, on two threads.
+        assert_eq!(piece_cut(PIECE - 16, 0, 64 << 20, 2, 0), 0);
+        assert!(piece_cut(PIECE - 16, 0, 64 << 20, 2, 1) > 0);
+    }
 
     /// The pieces cover a copy without gaps, each cut where the compare
     /// cuts (at multiples of 64 KiB of title memory).
@@ -4790,14 +4838,7 @@ impl Shadow {
         if threads == 1 {
             return scan(from, to);
         }
-        // Cut on piece boundaries, so that every thread sees whole pieces.
-        let cut = |i: usize| {
-            if i == threads {
-                return to;
-            }
-            let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
-        };
+        let cut = |i: usize| piece_cut(start, from, to, threads, i);
         let scan = &scan;
         std::thread::scope(|s| {
             let parts: Vec<_> = (0..threads)
