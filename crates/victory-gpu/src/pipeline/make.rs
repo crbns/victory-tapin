@@ -53,7 +53,55 @@ pub(crate) struct Pending {
     /// [`skip_wait`].
     asked_ms: AtomicU64,
     queued_ms: AtomicU64,
+    /// Drawn into colour targets and a depth target alike, with at least
+    /// [`colour_first_targets`] of the former: made before the other
+    /// requested ones ([`Queue::colour`]).
+    colour_first: bool,
 }
+
+/// `VICTORY_PIPELINE_COLOUR_FIRST=<n>` (unset or 0: off): requested
+/// pipelines that draw into `n` or more colour targets and a depth target
+/// are made before the other requested ones (passes over the screen still
+/// go first). 1 puts every such pipeline ahead of the depth-only ones (the
+/// title's depth prepass and shadows); 3 only the G-buffer kinds.
+///
+/// Why (notes\green-vehicles-20261127.md): with `--fox2-fast`
+/// (`VICTORY_PIPELINE_WAIT_BACKLOG=64`, `VICTORY_PIPELINE_WAIT_ONCE=1`) a draw
+/// whose pipeline is not made is dropped without a wait. In one line, first
+/// come first made, the depth prepass pipeline of a newly streamed object is
+/// asked for (and made) before its G-buffer one, so for as long as the line is
+/// (20-35 s at 100 queued, run 20261127-155317) the object has its depth
+/// and shadow but no G-buffer draw: it shows whatever the G-buffer held
+/// there, a flat lime green on whole vehicles.
+fn colour_first_targets() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_PIPELINE_COLOUR_FIRST").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        if n > 0 {
+            tracing::info!(
+                targets = n,
+                "pipelines drawing into {n} or more colour targets and a depth target are made before other requested ones \
+                 (VICTORY_PIPELINE_COLOUR_FIRST)"
+            );
+        }
+        n
+    })
+}
+
+/// Whether a pipeline of `graphics` goes in the colour lane when `least`
+/// colour targets are asked for (0: none does): a depth target, at least
+/// `least` colour targets, not a pass over the screen.
+fn goes_colour_first(graphics: Option<&GraphicsState>, screen: bool, least: u32) -> bool {
+    least > 0
+        && !screen
+        && graphics.is_some_and(|g| {
+            g.depth_format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN
+                && g.targets.NumRenderTargets >= least
+        })
+}
+
+/// Pipelines put in the colour lane since the start ([`colour_first_targets`]).
+static COLOUR_FIRST: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a compute shader of the pipeline carries `name`, a pipeline from
 /// pieces by the book's record of its program (`Shader::has_name`).
@@ -186,6 +234,7 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let colour_first = goes_colour_first(graphics.as_deref(), screen, colour_first_targets());
         Pending {
             screen,
             scene_input,
@@ -199,6 +248,7 @@ impl Pending {
             used: AtomicBool::new(false),
             asked_ms: AtomicU64::new(0),
             queued_ms: AtomicU64::new(0),
+            colour_first,
         }
     }
 
@@ -635,6 +685,10 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Requested ones that draw into colour targets and depth
+    /// ([`colour_first_targets`]): after the passes over the screen, before
+    /// [`Queue::requested`]. Empty with the switch off.
+    colour: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
@@ -645,7 +699,13 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            colour: VecDeque::new(),
         }
+    }
+
+    /// Whether nothing requested waits in either lane.
+    fn none_requested(&self) -> bool {
+        self.requested.is_empty() && self.colour.is_empty()
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -662,6 +722,10 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && p.colour_first {
+            p.queued_ms.store(stamp(), Ordering::Relaxed);
+            COLOUR_FIRST.fetch_add(1, Ordering::Relaxed);
+            self.colour.push_back(p.clone());
         } else if priority == REQUESTED {
             p.queued_ms.store(stamp(), Ordering::Relaxed);
             self.requested.push_back(p.clone());
@@ -680,7 +744,11 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self
+                .colour
+                .pop_front()
+                .or_else(|| self.requested.pop_front())
+                .or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -699,7 +767,7 @@ impl Queue {
     /// screen waits. It does not count in `slow_now` and is not marked
     /// `was_slow`: the workers' own limit and places stay as they are.
     fn take_slow(&mut self) -> Option<Arc<Pending>> {
-        if !self.requested.is_empty() || !self.screen.is_empty() {
+        if !self.none_requested() || !self.screen.is_empty() {
             return None;
         }
         // (One promoted since it was queued is skipped, as in `pop`.)
@@ -709,9 +777,13 @@ impl Queue {
     }
 
     /// When the oldest requested pipeline no worker has taken was queued
-    /// ([`FRONT_MS`]).
+    /// ([`FRONT_MS`]), of either lane.
     fn front_ms(&self) -> u64 {
-        self.requested.front().map_or(0, |p| p.queued_ms.load(Ordering::Relaxed))
+        let of = |list: &VecDeque<Arc<Pending>>| list.front().map_or(0, |p| p.queued_ms.load(Ordering::Relaxed));
+        match (of(&self.colour), of(&self.requested)) {
+            (0, other) | (other, 0) => other,
+            (a, b) => a.min(b),
+        }
     }
 }
 
@@ -753,7 +825,7 @@ fn next(screens_only: bool) -> Arc<Pending> {
             // Nothing asked for is left: the extra threads may take slow
             // ones now ([`slow_extras`]).
             if EXTRAS.load(Ordering::Relaxed) > 0
-                && queue.requested.is_empty()
+                && queue.none_requested()
                 && queue.screen.is_empty()
                 && !queue.slow.is_empty()
             {
@@ -933,6 +1005,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            colour_first = COLOUR_FIRST.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -1135,6 +1208,68 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &second));
         assert_eq!(queue.front_ms(), 0);
         assert_eq!(early.queued_ms.load(Ordering::Relaxed), 0);
+    }
+
+    /// With `VICTORY_PIPELINE_COLOUR_FIRST`, a requested pipeline that draws
+    /// into colour targets and depth is made before requested depth-only
+    /// ones asked for earlier; passes over the screen still go first; the
+    /// front of the line is the oldest of both lanes; extra threads wait for
+    /// both lanes to be empty.
+    #[test]
+    fn colour_pipelines_go_before_depth_only_ones() {
+        let of = |colour_first: bool, screen: bool| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.colour_first = colour_first;
+            p.screen = screen;
+            Arc::new(p)
+        };
+        let (depth, gbuffer, screen, slow) = (of(false, false), of(true, false), of(false, true), of(false, false));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&slow, EARLY, true), Some(true));
+        assert_eq!(queue.push(&depth, REQUESTED), Some(true));
+        depth.queued_ms.store(5, Ordering::Relaxed);
+        assert_eq!(queue.push(&gbuffer, REQUESTED), Some(true));
+        gbuffer.queued_ms.store(8, Ordering::Relaxed);
+        assert_eq!(queue.front_ms(), 5);
+        assert!(queue.take_slow().is_none());
+        if screens_first() {
+            assert_eq!(queue.push(&screen, REQUESTED), Some(true));
+            assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &screen));
+        }
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &gbuffer));
+        assert_eq!(gbuffer.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(queue.front_ms(), 5);
+        assert!(queue.take_slow().is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &depth));
+        assert_eq!(queue.front_ms(), 0);
+        assert!(Arc::ptr_eq(&queue.take_slow().unwrap(), &slow));
+    }
+
+    /// Which pipelines the switch puts in the colour lane: a depth target and
+    /// at least `least` colour targets, never a pass over the screen, none
+    /// with the switch off.
+    #[test]
+    fn the_colour_lane_takes_colour_and_depth_draws() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_UNKNOWN};
+        let state = |targets: u32, depth| {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = targets;
+            g.depth_format = depth;
+            g
+        };
+        let gbuffer = state(6, DXGI_FORMAT_D32_FLOAT);
+        let prepass = state(0, DXGI_FORMAT_D32_FLOAT);
+        let forward = state(1, DXGI_FORMAT_D32_FLOAT);
+        let post = state(1, DXGI_FORMAT_UNKNOWN);
+        assert!(goes_colour_first(Some(&gbuffer), false, 1));
+        assert!(goes_colour_first(Some(&gbuffer), false, 3));
+        assert!(!goes_colour_first(Some(&gbuffer), true, 1));
+        assert!(!goes_colour_first(Some(&gbuffer), false, 0));
+        assert!(!goes_colour_first(Some(&prepass), false, 1));
+        assert!(goes_colour_first(Some(&forward), false, 1));
+        assert!(!goes_colour_first(Some(&forward), false, 3));
+        assert!(!goes_colour_first(Some(&post), false, 1));
+        assert!(!goes_colour_first(None, false, 1));
     }
 
     /// Passes over the screen go before all others, and workers of their own

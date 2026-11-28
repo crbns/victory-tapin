@@ -191,6 +191,51 @@ fn air() -> f32 {
     })
 }
 
+/// What the raise does with violet light the title's probes left
+/// (`VICTORY_AMBIENT_VIOLET`), for the A/B of 826ba150: that filter took the
+/// purple foliage and the blue floor blotches away, and with them light the
+/// shade had (fox2 runs 20261127-151018 to -155317: shade near black where
+/// fox runs had it teal-blue and readable).
+/// - unset or `drop`: dropped, as 826ba150 does (magenta and the bluer kind).
+/// - `keep`: left as the title had it (fox, before 826ba150).
+/// - `magenta`: only the magenta kind dropped; the bluer kind kept (it is the
+///   test that could take sky light: blue over 2.5x green).
+/// - `grey`: both kinds keep their luminance and lose their colour (the
+///   usual bound by a multiple of the estimate still applies).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Violet {
+    Drop,
+    Keep,
+    Magenta,
+    Grey,
+}
+
+impl Violet {
+    /// The value the raise compares with.
+    fn word(self) -> f32 {
+        match self {
+            Violet::Drop => 0.0,
+            Violet::Keep => 1.0,
+            Violet::Magenta => 2.0,
+            Violet::Grey => 3.0,
+        }
+    }
+}
+
+fn parse_violet(set: &str) -> Violet {
+    match set.trim().to_ascii_lowercase().as_str() {
+        "keep" | "0" | "off" => Violet::Keep,
+        "magenta" => Violet::Magenta,
+        "grey" | "gray" => Violet::Grey,
+        _ => Violet::Drop,
+    }
+}
+
+fn violet() -> Violet {
+    static SET: OnceLock<Violet> = OnceLock::new();
+    *SET.get_or_init(|| parse_violet(&std::env::var("VICTORY_AMBIENT_VIOLET").unwrap_or_default()))
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -207,7 +252,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -217,6 +262,8 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    // `VICTORY_AMBIENT_VIOLET` ([`Violet::word`]): 0 drop, 1 keep, 2 magenta, 3 grey.
+    float violet;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -465,11 +512,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
     // sheet of paper in the prison cell; not an AMD-only fault.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    bool magenta = was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    bool bluer = was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02;
+    // `VICTORY_AMBIENT_VIOLET`: 0 drop both (as 826ba150), 1 keep (as
+    // before it), 2 drop the magenta kind only, 3 both kinds made grey.
+    if (violet < 0.5) {
+        if (magenta || bluer) was = 0.0;
+    } else if (violet < 1.5) {
+    } else if (violet < 2.5) {
+        if (magenta) was = 0.0;
+    } else if (magenta || bluer) {
+        was = dot(was, LUMA);
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -708,14 +765,21 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 5 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            tracing::info!(
+                ?role,
+                size = ?views.size,
+                level,
+                constant,
+                violet = ?violet(),
+                "a stand-in for the indirect light"
+            );
         }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -725,6 +789,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = violet().word().to_bits();
     let l = &list.list;
     let metered = crate::host::cardmeter::inside(list);
     // SAFETY: an open list with the heap of the views set; the title's
@@ -733,7 +798,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -793,6 +858,27 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+    }
+
+    #[test]
+    fn violet_settings() {
+        assert_eq!(parse_violet(""), Violet::Drop);
+        assert_eq!(parse_violet("drop"), Violet::Drop);
+        assert_eq!(parse_violet("nonsense"), Violet::Drop);
+        assert_eq!(parse_violet("keep"), Violet::Keep);
+        assert_eq!(parse_violet(" KEEP "), Violet::Keep);
+        assert_eq!(parse_violet("0"), Violet::Keep);
+        assert_eq!(parse_violet("magenta"), Violet::Magenta);
+        assert_eq!(parse_violet("grey"), Violet::Grey);
+        assert_eq!(parse_violet("gray"), Violet::Grey);
+        // The words the raise compares with (0 drop, 1 keep, 2 magenta, 3 grey).
+        assert_eq!(
+            [Violet::Drop, Violet::Keep, Violet::Magenta, Violet::Grey].map(Violet::word),
+            [0.0, 1.0, 2.0, 3.0]
+        );
+        // The root signature and the words sent agree on 16 constants (13 used, the
+        // constant buffer padded to whole rows of four).
+        assert!(SOURCE.contains("num32BitConstants=16"));
     }
 
     #[test]
