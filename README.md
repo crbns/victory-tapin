@@ -24,6 +24,7 @@ changed between two test runs. Kemerd's README, with the upstream one under it, 
 
 ## Contents
 
+- [Where it stands](#where-it-stands)
 - [What eats video memory in this title](#what-eats-video-memory-in-this-title)
 - [What this fork does about it](#what-this-fork-does-about-it)
 - [Status and measured numbers](#status-and-measured-numbers)
@@ -35,6 +36,34 @@ changed between two test runs. Kemerd's README, with the upstream one under it, 
 - [Hardware tested](#hardware-tested)
 - [Credits](#credits)
 - [Licence](#licence)
+
+## Where it stands
+
+Tested on one PC: Windows 11, Ryzen 9 3900X, 32 GB RAM, **GeForce RTX 3070 8 GB** (Resizable BAR on, driver
+621.40); the title's Xbox Series build v1.0.2.1, Series S profile, 1920x1080 output, the title's own upscaler, no
+DLSS and no frame generation. Frame rates are the layer's own count, in game, driving in the city; the latest
+build here is r21.
+
+| | |
+|---|---|
+| City driving, 6,000 to 9,000 draws a frame | 13.8-15.4 frames a second (65-72 ms a frame) |
+| Whole runs in game, about 5 minutes | about 14 frames a second |
+| Video memory | about 7.2 GB in use against a budget of 7.0-7.1 GB (a little over at times; render targets are kept on the card, textures go first); textures arrive within 16 frames of the title writing them, the upload queue peaks around 500 |
+| Textures held back or shown wrong | none held for room; about 90 slots a second still show another texture for a moment |
+| System memory shared with the card | 4.5-5 GB (the layer's own host copies of title buffers) |
+| Device losses, crashes | none in the measured runs since r8 |
+| First start of a new build | about 100 s of shader translation; static-sampler pipelines compile once over the first two starts, then load |
+| Before this fork's work (r16, same PC) | 11.7 frames a second, with grey, black and wrong-colour textures once memory filled |
+
+What is known to be wrong (details under [Known problems](#known-problems)):
+
+- **Lime-green vehicle paint** now and then; the cause is not found yet.
+- **Shade too dark** and **single lamps too bright at night**: the title's ray-traced light does not run here.
+- **Purple or pink road markings and blank signs** for a moment during heavy streaming.
+- **Bound by the CPU**: about 40 ms a frame preparing and sending the title's work; the card waits only 1.5 ms.
+- **NVIDIA's view heap is smaller than the title's** (1,000,000 against 1,245,184 slots); a fix is being tested.
+- Now and then the game starts inside a console window while its own window stays white; close both and start
+  again (a fix is being ported).
 
 ## What eats video memory in this title
 
@@ -188,8 +217,9 @@ Tests: `victory-gpu` 656 pass with 2 failing (`indirect` tests that fail the sam
 ## Known problems
 
 - **Lime vehicles.** Now and then a car's paint comes out lime green (body, window frames, rims), with correct
-  shading, lights and number plate. The vehicle is drawn; the paint shader reads a wrong input. The NVIDIA view
-  heap cap above is the leading lead (a material index in the band that reads another draw's view). Not fixed.
+  shading, lights and number plate. The vehicle is drawn; the paint shader reads a wrong input. A probe shows
+  the paint and decal slots it reads lie below NVIDIA's view heap cap, so the cap is probably not the cause.
+  Not fixed.
 - **Dark shade.** The title lights shade with ray-traced bounce light, which does not run here (no structure
   builder). Our estimate fills some of it; shade under trees and porches still looks too dark, most in daylight.
 - **Purple decals and markings.** Mostly the texture starvation above, much better since r21. Some remain, and
