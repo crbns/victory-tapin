@@ -2,7 +2,7 @@
 
 One PC: RTX 3070 8 GB (Windows' budget for the layer 6.7 to 7.25 GB, Resizable BAR on from 2026-11-27 evening),
 Ryzen 9 3900X (12 cores, 24 threads), 32 GB, Windows 11. Series S profile, 1920x1080 output, the title's own
-upscaler, no DLSS. Release builds `fox2 r1` to `r21` (the commits of this repository). Scenes are not the same from
+upscaler, no DLSS. Release builds `fox2 r1` to `r21` (the commits of this repository; r24's results are in the README). Scenes are not the same from
 run to run: compare at **matched draws a frame**, and read differences under about 1 fps or 3 ms as nothing. What a
 switch does is in the comment where the code reads it.
 
@@ -150,6 +150,12 @@ Measured on r20:
 | matched 6-7.5k / 7.5-9k / 9-10.5k draws | 14.4 / 12.7 / 12.1 fps | 15.4 / 13.8 / 13.2 fps |
 
 Shots looked right apart from one blank overhead sign.
+
+**Note (2026-11-28):** the r21 column above was read from samples taken during the run (the stats box in timed
+shots and single log lines). Over all its world-time 5 s texture lines, the same run (20261128-002351) gives
+higher figures: due median 269 and most 5,736; slots showing another texture median 474 a second; 2,060 slots
+held back for room in 19 of 56 lines; 1.46 % of slots first uploaded more than 16 frames after the write. The
+README compares r21 and r24 on that basis, and its per-second data is in [benchmarks/](benchmarks/README.md).
 
 ## 4. Pipelines
 
