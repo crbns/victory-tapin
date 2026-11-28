@@ -275,6 +275,51 @@ fn lamps() -> f32 {
     *SET.get_or_init(|| parse_share(&std::env::var("VICTORY_AMBIENT_LAMPS").unwrap_or_default()))
 }
 
+/// `VICTORY_AMBIENT_SKY_FILL=<k>[,<vis>]`: a fill for shade that scales with
+/// the sky, not with the screen (notes\shade-fill-20261127.md).
+///
+/// Why: shade was 0.6 to 1% of sunlit (p25/p95 of linear luma) where daylight
+/// shade is 10 to 25%, and a flat `constant:2` (run 20261127-192058) left it
+/// as dark: the sun is some 30 to 100 in the units of the title's light, the
+/// sky's light 10 to 30. The screen-mean floor (`VICTORY_AMBIENT_FLOOR`)
+/// failed because the screen's mean is low where shade fills the view.
+///
+/// The sky's light `S` is taken from the title's own resolve output (where
+/// its rays found nothing it is the sky's light, in the title's units, of the
+/// hour, outdoors only): its cells between the 70th and the 95th percentile,
+/// followed slowly (up in about a second, down in about five, so that walking
+/// into shade keeps it). Then in `raise`:
+/// - the title's own light there passes up to `k * S * creases` (not only up
+///   to `VICTORY_AMBIENT_MOST` times the dark estimate in shade);
+/// - the light is no less than `k * S * creases * vis`, `vis` a screen-space
+///   openness over 6 m (walls, ceilings and canopies on screen), `vis` (0 to
+///   1, 0.5 if not given) its strength, 0 none.
+///
+/// `k` is 0 to 1 (more is taken as 1: the fill comes back to the title's
+/// output, through its history, and must not feed itself). Unset or 0: off,
+/// byte for byte as before.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct SkyFill {
+    k: f32,
+    vis: f32,
+}
+
+fn parse_sky_fill(set: &str) -> Option<SkyFill> {
+    let mut parts = set.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
+    let k = parts.next().flatten().filter(|v| *v > 0.0)?.min(1.0);
+    let vis = parts.next().flatten().map_or(0.5, |v| v.clamp(0.0, 1.0));
+    Some(SkyFill { k, vis })
+}
+
+fn sky_fill() -> Option<SkyFill> {
+    static SET: OnceLock<Option<SkyFill>> = OnceLock::new();
+    *SET.get_or_init(|| parse_sky_fill(&std::env::var("VICTORY_AMBIENT_SKY_FILL").unwrap_or_default()))
+}
+
+/// How fast the sky's level follows upwards, a share a frame (downwards
+/// 0.15 of it).
+const SKY_FOLLOW: f32 = 0.05;
+
 /// A positive finite number, else 0.
 fn parse_share(set: &str) -> f32 {
     set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
@@ -301,7 +346,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -319,12 +364,19 @@ cbuffer Set : register(b0) {
     // `VICTORY_AMBIENT_LAMPS` ([`lamps`]): a texel the keep reads counts for
     // no more than this multiple of the slow mean (0: the fixed 20 only).
     float lamps;
+    // `VICTORY_AMBIENT_SKY_FILL` ([`sky_fill`]): the share of the sky's light
+    // (0: off), the strength of the openness, how fast the sky's level
+    // follows upwards.
+    float sky; float sky_vis; float sky_follow;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
-// light at each of the 25 places of a cell the keep reads (x; y: written).
+// light at each of the 25 places of a cell the keep reads (x; y: written),
+// from SKY on the title's resolved light in each cell (a: 1 if any) and at
+// SKY + CELLS the sky's level, followed slowly (a: 1 once set).
 #define SHARES (2 * CELLS + 1)
+#define SKY (SHARES + 25 * CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -508,6 +560,92 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+float3 clean(float3 was) {
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+    // sheet of paper in the prison cell; not an AMD-only fault.
+    bool magenta = was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    bool bluer = was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02;
+    // `VICTORY_AMBIENT_VIOLET`: 0 drop both (as 826ba150), 1 keep (as
+    // before it), 2 drop the magenta kind only, 3 both kinds made grey.
+    if (violet < 0.5) {
+        if (magenta || bluer) was = 0.0;
+    } else if (violet < 1.5) {
+    } else if (violet < 2.5) {
+        if (magenta) was = 0.0;
+    } else if (magenta || bluer) {
+        was = dot(was, LUMA);
+    }
+    return was;
+}
+// `VICTORY_AMBIENT_SKY_FILL`, before the raise: the title's resolved light
+// in each of the 64x36 cells, at 4x4 places, leaving out the sky's own
+// pixels, what is not a number and the violet garbage.
+[RootSignature(RS)]
+[numthreads(8, 4, 1)]
+void sky_cells(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    float3 sum = 0;
+    float n = 0;
+    for (uint y = 0; y < 4; y++) for (uint x = 0; x < 4; x++) {
+        int2 p = int2((float2(at.xy) + (float2(x, y) + 0.5) / 4.0) * size / float2(CX, CY));
+        if (seen(p, size).z >= 999.0) continue;
+        // (R9G9B9E5: always a finite number.)
+        float3 c = clean(unpack(light[p]));
+        c /= max(1.0, dot(c, LUMA) / 1000.0);
+        sum += c;
+        n += 1.0;
+    }
+    cells[SKY + at.y * CX + at.x] = n > 0.0 ? float4(sum / n, 1.0) : 0.0;
+}
+// The sky's level: the cells between the 70th and the 95th percentile of
+// their luminance (half-octave bins), so that the title's sky light outdoors
+// counts and neither the dark indoors nor a few blocks of probe memory do.
+// Followed slowly, up faster than down; kept as it was when less than a
+// tenth of the screen is ground (looking at the sky).
+uint sky_bin(float l) {
+    return uint(clamp(int(floor(2.0 * log2(max(l, 1e-6)))) + 40, 0, 63));
+}
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void sky_level() {
+    uint hist[64];
+    for (uint b = 0; b < 64; b++) hist[b] = 0;
+    uint n = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float4 c = cells[SKY + i];
+        if (c.a > 0.0) {
+            hist[sky_bin(dot(c.rgb, LUMA))] += 1;
+            n += 1;
+        }
+    }
+    if (n < CELLS / 10) return;
+    uint lo = 63, hi = 63, below = 0;
+    bool found_lo = false;
+    for (uint k = 0; k < 64; k++) {
+        below += hist[k];
+        if (!found_lo && below * 10 >= n * 7) { lo = k; found_lo = true; }
+        if (below * 20 >= n * 19) { hi = k; break; }
+    }
+    float3 sum = 0;
+    float m = 0;
+    for (uint j = 0; j < CELLS; j++) {
+        float4 c = cells[SKY + j];
+        uint at = sky_bin(dot(c.rgb, LUMA));
+        if (c.a > 0.0 && at >= lo && at <= hi) {
+            sum += c.rgb;
+            m += 1.0;
+        }
+    }
+    float3 now = sum / max(m, 1.0);
+    float4 was = cells[SKY + CELLS];
+    float rate = dot(now, LUMA) > dot(was.rgb, LUMA) ? sky_follow : 0.15 * sky_follow;
+    cells[SKY + CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -538,9 +676,33 @@ void raise(uint3 at : SV_DispatchThreadID) {
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
+    // `VICTORY_AMBIENT_SKY_FILL`: the sky's level, and how open the place is
+    // over 6 m on screen (walls, a ceiling, a canopy).
+    float4 sky_at = cells[SKY + CELLS];
+    bool fill = sky > 0.0 && sky_at.a > 0.0;
+    float3 sky_light = 0.0;
+    if (fill) {
+        float vis = 1.0;
+        float pv = min(6.0 * size.y / (2.0 * tan_y * c.z), 256.0);
+        if (sky_vis > 0.0 && pv >= 1.5 && c.z < 400.0) {
+            float sum = 0.0;
+            const int M = 8;
+            for (int i = 0; i < M; i++) {
+                float a = i * 2.399963 + noise * 6.2831853 + 1.0;
+                float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / M) * pv);
+                float3 v = seen(p + int2(round(o)), size) - c;
+                float vv = dot(v, v);
+                float over = dot(v, n) - 0.004 * c.z - 0.005;
+                sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / 36.0);
+            }
+            vis = saturate(1.0 - sky_vis * 2.0 * sum / M);
+        }
+        sky_light = max(sky_at.rgb, 0.0) * sky * open * vis;
+    }
     float3 found;
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
+        if (fill) found = max(found, sky_light);
         light[p] = pack(found);
         return;
     }
@@ -573,32 +735,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // creases. Sunlit surfaces keep the sun's light on top, so they change
     // little; a dark room's mean is low, so it stays dark.
     if (lift > 0.0) found = max(found, cells[CELLS].rgb * lift * level * open);
-    float3 was = unpack(light[p]);
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
-    bool magenta = was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02;
-    // And the bluer kind of it (blue over 2.5x green and over red): left as
-    // a faint violet by the line above. The sky's light keeps green above
-    // 0.4x blue, sunsets keep blue low, so neither is touched.
-    bool bluer = was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02;
-    // `VICTORY_AMBIENT_VIOLET`: 0 drop both (as 826ba150), 1 keep (as
-    // before it), 2 drop the magenta kind only, 3 both kinds made grey.
-    if (violet < 0.5) {
-        if (magenta || bluer) was = 0.0;
-    } else if (violet < 1.5) {
-    } else if (violet < 2.5) {
-        if (magenta) was = 0.0;
-    } else if (magenta || bluer) {
-        was = dot(was, LUMA);
-    }
+    float3 was = clean(unpack(light[p]));
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
+    // `VICTORY_AMBIENT_SKY_FILL`: and up to the share of the sky's level
+    // (shaded by the creases), however dark the estimate is in shade.
+    if (fill) top = max(top, dot(max(sky_at.rgb, 0.0), LUMA) * sky * open);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found);
+    // And no less than that share where it is open (`sky_light`).
+    if (fill) now = max(now, sky_light);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -618,7 +766,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -628,6 +776,8 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    sky_cells: ID3D12PipelineState,
+    sky_level: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
@@ -660,6 +810,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let sky_cells = pipeline("RAISE", s!("sky_cells"))?;
+    let sky_level = pipeline("RAISE", s!("sky_level"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
@@ -670,6 +822,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
+        sky_cells,
+        sky_level,
         air,
         reflect,
         cells: made(CELL_BYTES)?,
@@ -840,6 +994,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 floor = lift(),
                 most = most(),
                 lamps = lamps(),
+                sky_fill = ?sky_fill(),
                 "a stand-in for the indirect light"
             );
         }
@@ -848,7 +1003,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 20];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -861,6 +1016,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = violet().word().to_bits();
     words[13] = lift().to_bits();
     words[14] = lamps().to_bits();
+    let sky = sky_fill();
+    if let Some(SkyFill { k, vis }) = sky {
+        words[15] = k.to_bits();
+        words[16] = vis.to_bits();
+        words[17] = SKY_FOLLOW.to_bits();
+    }
     let l = &list.list;
     let metered = crate::host::cardmeter::inside(list);
     // SAFETY: an open list with the heap of the views set; the title's
@@ -890,6 +1051,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                }
+                if sky.is_some() {
+                    // The sky's level from what the title's program just
+                    // wrote, before the raise changes it.
+                    run(&pass.sky_cells, 8, 9, 1);
+                    run(&pass.sky_level, 1, 1, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -947,9 +1114,9 @@ mod tests {
             [Violet::Drop, Violet::Keep, Violet::Magenta, Violet::Grey].map(Violet::word),
             [0.0, 1.0, 2.0, 3.0]
         );
-        // The root signature and the words sent agree on 16 constants (13 used, the
+        // The root signature and the words sent agree on 20 constants (18 used, the
         // constant buffer padded to whole rows of four).
-        assert!(SOURCE.contains("num32BitConstants=16"));
+        assert!(SOURCE.contains("num32BitConstants=20"));
     }
 
     #[test]
@@ -976,9 +1143,47 @@ mod tests {
         let at = |name: &str| SOURCE.find(name).unwrap();
         assert!(at("float lift;") < at("float lamps;"));
         assert!(at("float lamps;") < at("};"));
-        assert!(SOURCE.contains("num32BitConstants=16"));
+        assert!(SOURCE.contains("num32BitConstants=20"));
         assert!(SOURCE.contains("if (lamps > 0.0 && slow.a > 0.0)"));
         assert!(SOURCE.contains("dot(c, LUMA) / bound"));
+    }
+
+    /// `VICTORY_AMBIENT_SKY_FILL=<k>[,<vis>]`: parse, the words (15 to 17,
+    /// after `lamps`, within the 20 root constants), the cells' room for it,
+    /// and that the raise uses it only when set.
+    #[test]
+    fn sky_fill_settings() {
+        assert_eq!(parse_sky_fill(""), None);
+        assert_eq!(parse_sky_fill("0"), None);
+        assert_eq!(parse_sky_fill("off"), None);
+        assert_eq!(parse_sky_fill("-0.5"), None);
+        assert_eq!(parse_sky_fill("nan"), None);
+        assert_eq!(parse_sky_fill("0.5"), Some(SkyFill { k: 0.5, vis: 0.5 }));
+        assert_eq!(parse_sky_fill(" 0.3 , 0 "), Some(SkyFill { k: 0.3, vis: 0.0 }));
+        assert_eq!(parse_sky_fill("0.3,1"), Some(SkyFill { k: 0.3, vis: 1.0 }));
+        assert_eq!(parse_sky_fill("0.3,4"), Some(SkyFill { k: 0.3, vis: 1.0 }));
+        assert_eq!(parse_sky_fill("0.3,x"), Some(SkyFill { k: 0.3, vis: 0.5 }));
+        // More than 1 is taken as 1 (the fill must not feed itself).
+        assert_eq!(parse_sky_fill("3"), Some(SkyFill { k: 1.0, vis: 0.5 }));
+        let at = |name: &str| SOURCE.find(name).unwrap();
+        assert!(at("float lamps;") < at("float sky;"));
+        assert!(at("float sky;") < at("float sky_vis;"));
+        assert!(at("float sky_vis;") < at("float sky_follow;"));
+        assert!(at("float sky_follow;") < at("};"));
+        // 18 words: level .. lamps (15), sky, sky_vis, sky_follow; the root
+        // signature has 20 (whole rows of four) and the host sends 20.
+        let block = &SOURCE[at("cbuffer Set")..at("};")];
+        let words = block.matches("float ").count() + block.matches("uint ").count();
+        assert_eq!(words, 18);
+        assert!(SOURCE.contains("num32BitConstants=20"));
+        // The cells' buffer has room for the sky's cells and its level.
+        assert_eq!(CELL_BYTES, (2 * CELLS + 1 + 25 * CELLS + CELLS + 1) * 16);
+        assert!(SOURCE.contains("#define SKY (SHARES + 25 * CELLS)"));
+        // Off (sky 0): the raise neither bounds nor fills by it.
+        assert!(SOURCE.contains("bool fill = sky > 0.0 && sky_at.a > 0.0;"));
+        assert!(SOURCE.contains("if (fill) top = max(top,"));
+        assert!(SOURCE.contains("if (fill) now = max(now, sky_light);"));
+        assert!(SKY_FOLLOW > 0.0 && SKY_FOLLOW < 1.0);
     }
 
     #[test]
