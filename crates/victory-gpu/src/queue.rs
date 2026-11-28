@@ -1138,7 +1138,6 @@ extern "system" fn present(
             Shown { frame, resource, spaces },
         );
         called.end();
-        #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
     }
@@ -1182,9 +1181,16 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     frame_ends();
     S_OK
+}
+
+/// Release builds: the title's present is over, for the in-run A/B of
+/// `crate::cuts`' switches alone (`crate::ab`; nothing without `VICTORY_AB`).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn frame_ends() {
+    crate::ab::presented(|_, _, _| {});
 }
 
 /// Diagnostics: the title's present is over.

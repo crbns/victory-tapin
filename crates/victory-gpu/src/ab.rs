@@ -3,8 +3,12 @@
 //! every so many seconds, at a present, the next phase begins; switch number
 //! n is on in the phases whose number has bit n, so that all combinations
 //! come one after another, again and again. Each phase's frame times are
-//! logged at its end (the frames of its first second left out). A switch
-//! named here does not go by its own variable any more.
+//! logged at its end (the frames of its first second left out), with the
+//! per-frame counters of `crate::cuts` over the same frames. A switch named
+//! here does not go by its own variable any more.
+//!
+//! In every build (the phases and their lines); most switches look here only
+//! in diagnostics builds, those of `crate::cuts` in release builds too.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -30,6 +34,7 @@ fn asked() -> Option<&'static Asked> {
 static BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether `switch` is on now, if it is one of those that change.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn pick(switch: &str) -> Option<bool> {
     bit(switch).map(on)
 }
@@ -53,6 +58,8 @@ struct Phase {
     drawn: u64,
     frames: Vec<f32>,
     draws: u64,
+    /// `crate::cuts::sample` at the phase's first counted frame.
+    counted_from: Option<[u64; crate::cuts::C::N]>,
 }
 
 /// The frames' mean, median and nine tenths.
@@ -84,10 +91,16 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         drawn,
         frames: Vec::new(),
         draws: 0,
+        counted_from: None,
     });
     if (now - p.began).as_secs_f64() > 1.0 {
-        p.frames.push((now - p.last).as_secs_f32() * 1000.0);
-        p.draws += drawn.saturating_sub(p.drawn);
+        if p.counted_from.is_none() {
+            // (From the end of the frame before the first counted one.)
+            p.counted_from = Some(crate::cuts::sample());
+        } else {
+            p.frames.push((now - p.last).as_secs_f32() * 1000.0);
+            p.draws += drawn.saturating_sub(p.drawn);
+        }
     }
     (p.last, p.drawn) = (now, drawn);
     let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
@@ -98,8 +111,13 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
+    let counted = match &p.counted_from {
+        Some(from) => crate::cuts::phase_text(from, &crate::cuts::sample(), p.frames.len() as f64),
+        None => String::from("nothing counted"),
+    };
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; \
+         per frame: {counted}",
         p.number,
         on.join(" "),
         p.frames.len(),
@@ -109,7 +127,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
     BITS.store(will, Relaxed);
-    (p.number, p.began, p.draws) = (number, now, 0);
+    (p.number, p.began, p.draws, p.counted_from) = (number, now, 0, None);
     p.frames.clear();
 }
 

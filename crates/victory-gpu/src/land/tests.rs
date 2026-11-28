@@ -66,6 +66,63 @@ fn the_pool_calls_every_number_once() {
     }
 }
 
+/// With the cuts (`VICTORY_WAKE_TREE`, `VICTORY_JOIN_SPIN_US`) in every
+/// combination, and changing between batches as `VICTORY_AB` changes them:
+/// every number once, from several callers, and a join returns only after
+/// every call (slow numbers make helpers still busy at the join).
+#[test]
+fn the_pool_with_tree_wakes_and_spun_joins_calls_every_number_once() {
+    for threads in [2usize, 4, 7] {
+        let pool = Pool::new("victory-land", threads);
+        std::thread::scope(|s| {
+            for caller in 0..3usize {
+                s.spawn(move || {
+                    for round in 0..200usize {
+                        let (tree, spin) = [(true, 0), (false, 50), (true, 50), (true, 1), (false, 0)][(round + caller) % 5];
+                        let count = round * 7 % 40;
+                        let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+                        let slow = round % 4 == 0;
+                        pool.each_with(
+                            count,
+                            &|i| {
+                                if slow && i % 3 == 0 {
+                                    std::thread::sleep(std::time::Duration::from_micros(200));
+                                }
+                                calls[i].fetch_add(1, Ordering::Relaxed);
+                            },
+                            tree,
+                            spin,
+                        );
+                        assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1), "{threads} threads, round {round}");
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// With the cuts on, a panic still reaches the caller and the pool goes on.
+#[test]
+fn a_panicking_job_reaches_the_caller_with_tree_wakes() {
+    let pool = Pool::new("victory-land", 4);
+    for bad in 0..8usize {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.each_with(8, &|i| assert_ne!(i, bad, "(expected)"), true, 30);
+        }));
+        assert!(ran.is_err());
+        let n = AtomicUsize::new(0);
+        pool.each_with(
+            20,
+            &|i| {
+                n.fetch_add(i, Ordering::Relaxed);
+            },
+            true,
+            30,
+        );
+        assert_eq!(n.into_inner(), 190);
+    }
+}
+
 /// A job that panics is told to the caller, and the pool goes on.
 #[test]
 fn a_panicking_job_reaches_the_caller() {

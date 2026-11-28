@@ -205,6 +205,10 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// Helpers inside a call, as `State::running`, but counted down without
+    /// the lock: what a join spins on (`VICTORY_JOIN_SPIN_US`). A hint only:
+    /// the join still ends on `State::running`, under the lock.
+    busy: std::sync::atomic::AtomicUsize,
 }
 
 struct State {
@@ -215,6 +219,9 @@ struct State {
     /// Helpers inside a call.
     running: usize,
     panicked: bool,
+    /// With `VICTORY_WAKE_TREE`: helpers that helpers may still wake for
+    /// this batch (`crate::cuts`); 0 otherwise.
+    wake_left: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -231,11 +238,12 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false, wake_left: 0 }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            busy: std::sync::atomic::AtomicUsize::new(0),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -261,11 +269,23 @@ impl Pool {
                 continue;
             };
             state.running += 1;
+            self.busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // `VICTORY_WAKE_TREE`: up to two more helpers, while numbers are
+            // left and the caller left wakes to do (0 without the switch).
+            let wake = if state.next < state.count { state.wake_left.min(2) } else { 0 };
+            state.wake_left -= wake;
             drop(state);
+            if wake > 0 {
+                for _ in 0..wake {
+                    self.more.notify_one();
+                }
+                crate::cuts::add(crate::cuts::C::HELPER_WAKES, wake as u64);
+            }
             let working = crate::timeline::span("a landing's job");
             // SAFETY: counted in `running`, so `each` has not returned.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
             working.end();
+            self.busy.fetch_sub(1, std::sync::atomic::Ordering::Release);
             priority.keep();
             state = self.state();
             state.running -= 1;
@@ -279,6 +299,14 @@ impl Pool {
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        // (Read once for the batch: `VICTORY_AB` may flip them between
+        // batches.)
+        self.each_with(count, f, crate::cuts::wake_tree(), crate::cuts::join_spin_us());
+    }
+
+    /// [`Pool::each`] with `VICTORY_WAKE_TREE` (`tree`) and
+    /// `VICTORY_JOIN_SPIN_US` (`spin`, microseconds; 0: none) as given.
+    fn each_with(&self, count: usize, f: &(dyn Fn(usize) + Sync), tree: bool, spin: u64) {
         if count < 2 || self.threads < 2 {
             (0..count).for_each(f);
             return;
@@ -288,13 +316,26 @@ impl Pool {
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
+        // The helpers the batch wants woken: every one, or one less than
+        // the numbers.
+        let wanted = if count > self.threads { self.threads - 1 } else { count - 1 };
         let mut state = self.state();
         (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        // With `VICTORY_WAKE_TREE` the caller wakes one, and helpers that
+        // begin a number the rest ([`Pool::help`]): no more than before.
+        state.wake_left = if tree { wanted - 1 } else { 0 };
         drop(state);
-        if count > self.threads {
+        if tree {
+            self.more.notify_one();
+        } else if count > self.threads {
             self.more.notify_all();
         } else {
             (1..count).for_each(|_| self.more.notify_one());
+        }
+        // (Counted only with a cut on: off, the pools are as they were.)
+        let counted = tree || spin > 0;
+        if counted {
+            crate::cuts::add(crate::cuts::C::CALLER_WAKES, if tree { 1 } else { wanted as u64 });
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
@@ -305,11 +346,27 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        state.wake_left = 0;
+        let joining = std::time::Instant::now();
+        // `VICTORY_JOIN_SPIN_US`: awake while helpers finish their numbers.
+        // No helper takes one after `work` is `None`, so `busy` only falls;
+        // at 0 each helper is at most about to take the lock and count
+        // itself out of `running`, which ends the join below as always.
+        if spin > 0 && state.running > 0 {
+            drop(state);
+            let spun = crate::cuts::spin_until(spin, || self.busy.load(std::sync::atomic::Ordering::Acquire) == 0);
+            crate::cuts::add(if spun { crate::cuts::C::JOINS_SPUN } else { crate::cuts::C::JOINS_SLEPT }, 1);
+            state = self.state();
+        }
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         let panicked = state.panicked;
         drop(state);
+        if counted {
+            crate::cuts::add(crate::cuts::C::FORKS, 1);
+            crate::cuts::add(crate::cuts::C::JOIN_NS, joining.elapsed().as_nanos() as u64);
+        }
         if let Err(panic) = ran {
             std::panic::resume_unwind(panic);
         }

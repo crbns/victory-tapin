@@ -3737,6 +3737,13 @@ impl HostHeap {
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        self.constant_at_holding(index, buffer, gpu, size, holds);
+    }
+
+    /// [`HostHeap::constant_at`]; `holds`: whether the slot holds `buffer`
+    /// (else what it held before is let go, and it holds nothing: for a
+    /// buffer held elsewhere for as long as any slot may show it).
+    pub(crate) fn constant_at_holding(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, holds: bool) {
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,

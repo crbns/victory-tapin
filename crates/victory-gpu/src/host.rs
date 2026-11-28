@@ -4156,6 +4156,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod beside;
 mod card_steps;
 pub(crate) mod cardmeter;
 pub(crate) mod passmeter;
@@ -4459,12 +4460,20 @@ fn textures_apart(others: Vec<(usize, usize)>, textures: &[(usize, usize)]) -> b
     textures.iter().all(|&(at, end)| !touches(&joined, at, end))
 }
 
+/// Where the texture read-backs beside a landing run ([`TextureBacks`]).
+enum Beside {
+    /// A thread of its own, as before.
+    Thread(std::thread::JoinHandle<()>),
+    /// The kept thread (`VICTORY_TEXBACK_WORKER=1`, [`beside`]).
+    Kept(std::sync::Arc<beside::Landing>),
+}
+
 /// The texture read-backs landed beside ([`TextureBacks`]), waited for and
 /// put back into `flights`' lists (each flight's lists, in the order of the
 /// batch). A panic on that thread goes on here, as it would have on this
 /// one.
 fn texture_backs_done(
-    beside: &mut Option<(std::sync::Arc<TextureBacks>, Option<std::thread::JoinHandle<()>>)>,
+    beside: &mut Option<(std::sync::Arc<TextureBacks>, Option<Beside>)>,
     flights: &[&[crate::list::Detached]],
 ) {
     let Some((backs, handle)) = beside.take() else {
@@ -4472,9 +4481,18 @@ fn texture_backs_done(
     };
     if let Some(handle) = handle {
         let _waiting = crate::timeline::span("landing: waiting for the texture read-backs beside");
-        if let Err(panic) = handle.join() {
-            std::panic::resume_unwind(panic);
+        let waiting = std::time::Instant::now();
+        match handle {
+            Beside::Thread(handle) => {
+                if let Err(panic) = handle.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            // (The kept thread dropped the job, and its clone, before it
+            // said the job had ended.)
+            Beside::Kept(landing) => landing.wait(),
         }
+        crate::cuts::add(crate::cuts::C::TEXBACK_WAIT_NS, waiting.elapsed().as_nanos() as u64);
     }
     // (The thread's clone went with it.)
     if let Ok(backs) = std::sync::Arc::try_unwrap(backs) {
@@ -5653,14 +5671,35 @@ impl Host {
             if let Some(backs) = TextureBacks::take(&items) {
                 let backs = std::sync::Arc::new(backs);
                 let theirs = backs.clone();
-                let spawned =
-                    std::thread::Builder::new().name("victory-texback".into()).spawn(move || theirs.land());
-                let handle = match spawned {
-                    Ok(handle) => Some(handle),
-                    // No thread: here, now, before anything else lands.
-                    Err(_) => {
-                        backs.land();
-                        None
+                // `VICTORY_TEXBACK_WORKER=1`: on the kept thread (`beside`),
+                // the same job; else a thread of its own, as before.
+                let handle = if crate::cuts::texback_worker() {
+                    match beside::texture_backs(Box::new(move || theirs.land())) {
+                        Ok(landing) => {
+                            crate::cuts::add(crate::cuts::C::TEXBACK_JOBS, 1);
+                            Some(Beside::Kept(landing))
+                        }
+                        // No kept thread: here, now, before anything else
+                        // lands (the job, with its clone, is dropped).
+                        Err(job) => {
+                            drop(job);
+                            backs.land();
+                            None
+                        }
+                    }
+                } else {
+                    let spawned =
+                        std::thread::Builder::new().name("victory-texback".into()).spawn(move || theirs.land());
+                    match spawned {
+                        Ok(handle) => {
+                            crate::cuts::add(crate::cuts::C::TEXBACK_THREADS, 1);
+                            Some(Beside::Thread(handle))
+                        }
+                        // No thread: here, now, before anything else lands.
+                        Err(_) => {
+                            backs.land();
+                            None
+                        }
                     }
                 };
                 beside = Some((backs, handle));
@@ -6058,7 +6097,12 @@ impl Host {
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true)
+            // (Counted for `crate::cuts`' lines and A/B phases.)
+            let submitting = std::time::Instant::now();
+            let sent = self.submit(&runs, parts, true);
+            crate::cuts::add(crate::cuts::C::SUBMIT_NS, submitting.elapsed().as_nanos() as u64);
+            crate::cuts::add(crate::cuts::C::SUBMITS, 1);
+            sent
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -8857,6 +8901,7 @@ fn submit_split_line(frames: f64) {
     send_thread::line(frames);
     crate::watch::ask_line(frames);
     crate::shadow::wide_line(frames);
+    crate::cuts::line(frames);
     crate::fastcopy::line(frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {

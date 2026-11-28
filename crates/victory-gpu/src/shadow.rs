@@ -1726,6 +1726,7 @@ fn workers() -> &'static Workers {
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
+                KEPT.set(true);
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let mut priority = crate::cores::Priority::new();
                 let workers = WORKERS.get().expect("made above");
@@ -1773,6 +1774,11 @@ pub(crate) fn wide_line(frames: f64) {
     );
 }
 
+thread_local! {
+    /// Whether this thread is one of those kept for [`wide`].
+    static KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
@@ -1780,6 +1786,12 @@ fn wide(jobs: Vec<Job>) {
         for job in jobs {
             job();
         }
+        return;
+    }
+    // (Read once for the call: `VICTORY_AB` may flip them between calls.)
+    let (tree, spin_us) = (crate::cuts::wake_tree(), crate::cuts::join_spin_us());
+    if tree || spin_us > 0 {
+        wide_lean(jobs, tree, spin_us);
         return;
     }
     let workers = workers();
@@ -1835,6 +1847,123 @@ fn wide(jobs: Vec<Job>) {
     WIDE[0].fetch_add(1, Ordering::Relaxed);
     WIDE[1].fetch_add(worked.as_nanos() as u64, Ordering::Relaxed);
     WIDE[2].fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+    crate::cuts::add(crate::cuts::C::CALLER_WAKES, wake as u64);
+    crate::cuts::add(crate::cuts::C::FORKS, 1);
+    crate::cuts::add(crate::cuts::C::JOIN_NS, waited.as_nanos() as u64);
+}
+
+/// The jobs of a [`wide_lean`] call not done yet, and where its caller
+/// sleeps until they are.
+struct Join {
+    left: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+/// [`wide`] with `VICTORY_WAKE_TREE` (`tree`) or `VICTORY_JOIN_SPIN_US`
+/// (`spin_us`, microseconds) on (`crate::cuts`). The same jobs on the same
+/// threads; what differs is who wakes the helpers and how the caller waits.
+///
+/// Waking (`tree`): the caller wakes one helper. A job begun on a kept
+/// thread first wakes up to two more, while some of the `wake` the caller
+/// would have woken are left ([`Workers::there`] says jobs are waiting).
+/// So at most as many helpers are woken as before, and a helper that is not
+/// woken leaves its jobs to the others and to the caller, which takes what
+/// nobody took, as before. No job waits for a wake: the caller runs jobs
+/// itself until the queue is empty. (Lost wake-ups: the jobs are in the
+/// queue, under its lock, before any `notify_one`; a helper sleeps only
+/// after finding it empty under that lock, as before.)
+///
+/// Joining: each job counts itself out of `left` (AcqRel) after it ran; the
+/// one that brings it to 0 takes `lock` and wakes the caller. The caller
+/// looks at `left` awake for up to `spin_us` microseconds, then takes `lock`
+/// and sleeps while `left` is not 0, checked under it. The last job takes
+/// `lock` after its decrement, so either the caller sees 0 under the lock,
+/// or it is asleep on `done` (the lock released) when the last job takes
+/// the lock and wakes it. A job's writes happen before its decrement, and
+/// the caller reads 0 with Acquire: it sees them all, as with the old
+/// mutex.
+fn wide_lean(jobs: Vec<Job>, tree: bool, spin_us: u64) {
+    use std::sync::atomic::AtomicUsize;
+    let workers = workers();
+    let _wide = crate::timeline::span("work spread over threads");
+    let began = std::time::Instant::now();
+    let wake = (jobs.len() - 1).min(wide_threads());
+    let join = Arc::new(Join {
+        left: AtomicUsize::new(jobs.len()),
+        lock: Mutex::new(()),
+        done: std::sync::Condvar::new(),
+    });
+    // The wakes left to helpers: those the caller does not do itself.
+    let to_wake = Arc::new(AtomicUsize::new(if tree { wake.saturating_sub(1) } else { 0 }));
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs {
+            let (join, to_wake) = (join.clone(), to_wake.clone());
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(Box::new(move || {
+                if tree && KEPT.get() {
+                    for _ in 0..2 {
+                        if workers.there.load(Ordering::Acquire) == 0
+                            || to_wake.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_err()
+                        {
+                            break;
+                        }
+                        workers.more.notify_one();
+                        crate::cuts::add(crate::cuts::C::HELPER_WAKES, 1);
+                    }
+                }
+                job();
+                if join.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    drop(join.lock.lock().unwrap_or_else(|e| e.into_inner()));
+                    join.done.notify_all();
+                }
+            }));
+        }
+    }
+    let woken = if tree {
+        workers.more.notify_one();
+        1
+    } else if wake >= wide_threads() {
+        workers.more.notify_all();
+        wake
+    } else {
+        (0..wake).for_each(|_| workers.more.notify_one());
+        wake
+    };
+    loop {
+        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        match job {
+            Some(job) => {
+                workers.there.fetch_sub(1, Ordering::AcqRel);
+                job()
+            }
+            None => break,
+        }
+    }
+    let worked = began.elapsed();
+    let done = || join.left.load(Ordering::Acquire) == 0;
+    // (`VICTORY_WIDE_SPIN` as in `wide`; nothing when it is 0.)
+    spin(done);
+    if !done() {
+        if spin_us > 0 && crate::cuts::spin_until(spin_us, done) {
+            crate::cuts::add(crate::cuts::C::JOINS_SPUN, 1);
+        } else {
+            let mut lock = join.lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !done() {
+                lock = join.done.wait(lock).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(lock);
+            crate::cuts::add(crate::cuts::C::JOINS_SLEPT, 1);
+        }
+    }
+    let waited = began.elapsed().saturating_sub(worked);
+    WIDE[0].fetch_add(1, Ordering::Relaxed);
+    WIDE[1].fetch_add(worked.as_nanos() as u64, Ordering::Relaxed);
+    WIDE[2].fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+    crate::cuts::add(crate::cuts::C::CALLER_WAKES, woken as u64);
+    crate::cuts::add(crate::cuts::C::FORKS, 1);
+    crate::cuts::add(crate::cuts::C::JOIN_NS, waited.as_nanos() as u64);
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -2056,7 +2185,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_lean};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2077,6 +2206,43 @@ mod wide_tests {
             wide(jobs);
             assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} jobs");
         }
+    }
+
+    /// With the cuts (`VICTORY_WAKE_TREE`, `VICTORY_JOIN_SPIN_US`) in each
+    /// combination, from several threads at once and mixed with the old
+    /// way: every job runs once and the call returns only after all have,
+    /// also when helpers are still busy at the join.
+    #[test]
+    fn all_jobs_run_before_wide_returns_with_tree_wakes_and_spun_joins() {
+        std::thread::scope(|s| {
+            for caller in 0..3usize {
+                s.spawn(move || {
+                    for round in 0..150usize {
+                        let n = [2usize, 3, 7, 13, 40][round % 5];
+                        let ran = Arc::new(AtomicUsize::new(0));
+                        let slow = round % 3 == 0;
+                        let jobs: Vec<Job> = (0..n)
+                            .map(|i| {
+                                let ran = ran.clone();
+                                Box::new(move || {
+                                    if slow && i % 2 == 0 {
+                                        std::thread::sleep(std::time::Duration::from_micros(150));
+                                    }
+                                    ran.fetch_add(i + 1, Ordering::Release);
+                                }) as Job
+                            })
+                            .collect();
+                        match (round + caller) % 4 {
+                            0 => wide_lean(jobs, true, 0),
+                            1 => wide_lean(jobs, false, 40),
+                            2 => wide_lean(jobs, true, 40),
+                            _ => wide(jobs),
+                        }
+                        assert_eq!(ran.load(Ordering::Acquire), n * (n + 1) / 2, "{n} jobs, round {round}");
+                    }
+                });
+            }
+        });
     }
 
     /// Copies cut into jobs copy every byte once: long ones, short ones

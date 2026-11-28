@@ -746,6 +746,29 @@ fn record(
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    /// Whether `between` is in [`HELD`] (`VICTORY_STEP_SLOTS_LEAN`).
+    held: bool,
+}
+
+/// With `VICTORY_STEP_SLOTS_LEAN=1` (`crate::cuts`): every buffer between
+/// whose slots were made without holding it, held from then on for the whole
+/// run. A slot that shows such a buffer never needs to hold it: it cannot go
+/// while the slot may still be read. Few of them: one per list in [`POOL`],
+/// as many as submissions with steps were ever in the air at once, 4 MiB
+/// each; they were kept in the pool for the whole run already (only a flight
+/// dropped without landing let one go).
+static HELD: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+/// Whether the slots of fills done on the card are made without holding
+/// their buffer, which [`HELD`] holds (`VICTORY_STEP_SLOTS_LEAN=1`; off by
+/// default). Before, each of the 7,000 slots a frame held the buffer: a
+/// reference taken and the one it held before given to `retire_resource`
+/// (the global `RETIRED` mutex the translators contend for), and each looked
+/// up its heap under the descriptors' lock again
+/// (`descriptor::constant_slots_unheld`).
+fn slots_lean() -> bool {
+    static CELL: OnceLock<Result<bool, u32>> = OnceLock::new();
+    crate::cuts::switch_on("VICTORY_STEP_SLOTS_LEAN", &CELL)
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -992,7 +1015,7 @@ impl Host {
         }
         lap(2, &mut clock);
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(mut own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -1050,7 +1073,22 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
+        // (Read once for the submission: `VICTORY_AB` may flip it.)
+        let lean_slots = slots_lean();
+        if lean_slots && !own.held {
+            // Before any slot shows it unheld: from now on it is never let go.
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).push(own.between.clone());
+            own.held = true;
+        }
         crate::land::each_under(parts, &|part| {
+            if lean_slots {
+                let slots = ops.iter().filter_map(|op| match &op.to {
+                    To::Slot(heap, index) if *index as usize / 4 % parts == part => Some((*heap, *index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                });
+                crate::descriptor::constant_slots_unheld(slots, &own.between);
+                return;
+            }
             for op in &ops {
                 if let To::Slot(heap, index) = &op.to
                     && *index as usize / 4 % parts == part
@@ -1061,6 +1099,9 @@ impl Host {
             }
         });
         lap(4, &mut clock);
+        if lean_slots {
+            crate::cuts::add(crate::cuts::C::SLOTS_UNHELD, ops.iter().filter(|op| matches!(op.to, To::Slot(..))).count() as u64);
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1086,7 +1127,7 @@ impl Host {
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         list.meter_as(super::cardmeter::Kind::Steps);
-        Some(Own { list, between })
+        Some(Own { list, between, held: false })
     }
 }
 

@@ -874,6 +874,39 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// [`constant_slot`] for many slots, all views of `buffer`, which the slots
+/// do not hold (`VICTORY_STEP_SLOTS_LEAN=1`, `crate::cuts`: the card steps'
+/// buffers between, which are held for the whole run instead). The heaps are
+/// looked up under one read lock for all of them (the last heap found is
+/// asked first), not one lock and one search a slot: some 7,000 slots a frame
+/// on eight threads went through the same lock word. The lock is held for no
+/// other kind of work than [`constant_slot`] held it for (`constant_at`),
+/// only for more slots in a row; a heap dropped meanwhile waits for them.
+#[cfg(windows)]
+pub(crate) fn constant_slots_unheld(slots: impl Iterator<Item = (usize, u32, u64, u32)>, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
+    for (heap, index, gpu, size) in slots {
+        let host = match last {
+            Some((at, host)) if at == heap => host,
+            _ => {
+                let host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                    // SAFETY: registered heaps are live (removed when
+                    // dropped, which waits for the read lock held here).
+                    unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+                } else {
+                    None
+                };
+                last = Some((heap, host));
+                host
+            }
+        };
+        if let Some(host) = host {
+            host.constant_at_holding(index, buffer, gpu, size, false);
+        }
+    }
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
