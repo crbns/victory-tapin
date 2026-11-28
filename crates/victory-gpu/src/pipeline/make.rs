@@ -53,6 +53,11 @@ pub(crate) struct Pending {
     /// [`skip_wait`].
     asked_ms: AtomicU64,
     queued_ms: AtomicU64,
+    /// The title frame of the first ask (`u64::MAX`: none yet), and whether
+    /// it was put in a front lane ([`request_front`]; set under [`QUEUE`]'s
+    /// lock, read outside it only as a hint).
+    asked_frame: AtomicU64,
+    fronted: AtomicBool,
     /// Drawn into colour targets and a depth target alike, with at least
     /// [`colour_first_targets`] of the former: made before the other
     /// requested ones ([`Queue::colour`]).
@@ -102,6 +107,103 @@ fn goes_colour_first(graphics: Option<&GraphicsState>, screen: bool, least: u32)
 
 /// Pipelines put in the colour lane since the start ([`colour_first_targets`]).
 static COLOUR_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_PIPELINE_REQUEST_FRONT=1` (off by default): a pipeline that a
+/// draw or dispatch asks for while it is queued and no worker has begun it
+/// goes into a front lane that the workers take before the other requested
+/// ones ([`Queue::front`], [`Queue::front_colour`]):
+/// - one queued at creation (the early or slow lane, known from earlier
+///   runs to be needed) at its first ask, instead of the back of the line;
+/// - one already requested that is asked for again in a later frame (it is
+///   still drawn with, not a pass run once or an object gone again).
+///
+/// Passes over the screen keep their own lane, ahead of all. Within the
+/// front, colour-and-depth pipelines ([`colour_first_targets`]) go first, as
+/// in the line behind it. So that the line behind it is not starved, one of
+/// every [`FRONT_RUN`] + 1 takes goes to it while both have work.
+///
+/// Why (notes\black-intro-20261127.md): the title's auto-exposure computes,
+/// queued at creation in the slow lane, went to the back of a requested line
+/// of hundreds at the world's first frame, and with
+/// `VICTORY_PIPELINE_WAIT_BACKLOG=64` every dispatch of them was dropped
+/// until the line reached them (27-153 s of black world).
+fn request_front() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PIPELINE_REQUEST_FRONT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "requested pipelines queued at creation or asked for again go before the others \
+                 (VICTORY_PIPELINE_REQUEST_FRONT)"
+            );
+        }
+        on
+    })
+}
+
+/// Takes in a row from the front lanes while the other requested lanes have
+/// work, before one of theirs ([`request_front`]).
+const FRONT_RUN: u32 = 3;
+
+/// Pipelines put in a front lane since the last line of [`fronted_said`]:
+/// from the early or slow lane at their first ask, and asked for again in a
+/// later frame; and since the start, both together.
+static FRONTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FRONTED_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// One line of [`FRONTED`] at most every second, from the thread that has
+/// just put one in a front lane; `front` and `behind` are the front lanes'
+/// and the other requested lanes' lengths then.
+fn fronted_said(front: usize, behind: usize) {
+    static SAID_MS: AtomicU64 = AtomicU64::new(0);
+    let (now, last) = (stamp(), SAID_MS.load(Ordering::Relaxed));
+    if now.saturating_sub(last) < 1_000 || SAID_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let n: Vec<u64> = FRONTED.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    tracing::info!(
+        "requested pipelines moved to the front in the last {:.1} s: {} queued at creation (early/slow), {} asked for again \
+         in a later frame; {} in the front lanes, {} requested behind them, {} being made (VICTORY_PIPELINE_REQUEST_FRONT)",
+        if last == 0 { 0.0 } else { now.saturating_sub(last) as f64 / 1e3 },
+        n[0],
+        n[1],
+        front,
+        behind,
+        waiting(),
+    );
+}
+
+/// Whether a draw or dispatch in `frame` asking again for a pipeline in
+/// `state` moves it to a front lane: requested, not begun, not in a front
+/// lane yet, first asked for in an earlier frame (`asked`; `u64::MAX`: not
+/// noted yet).
+fn fronts_again(fronted: bool, state: u8, asked: u64, frame: u64) -> bool {
+    !fronted && state == REQUESTED && asked != u64::MAX && asked < frame
+}
+
+/// A draw or dispatch in `frame` asks again for `p`, which is not made
+/// ([`request_front`], [`fronts_again`]).
+fn ask_again(p: &Arc<Pending>, frame: u64) {
+    if !fronts_again(
+        p.fronted.load(Ordering::Relaxed),
+        p.queue_state.load(Ordering::Relaxed),
+        p.asked_frame.load(Ordering::Relaxed),
+        frame,
+    ) || !workers()
+    {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !queue.refront(p) {
+        return;
+    }
+    FRONTED[1].fetch_add(1, Ordering::Relaxed);
+    FRONTED_ALL.fetch_add(1, Ordering::Relaxed);
+    FRONT_MS.store(queue.front_ms(), Ordering::Relaxed);
+    let lengths = queue.lengths();
+    drop(queue);
+    fronted_said(lengths.0, lengths.1);
+}
 
 /// Whether a compute shader of the pipeline carries `name`, a pipeline from
 /// pieces by the book's record of its program (`Shader::has_name`).
@@ -248,6 +350,8 @@ impl Pending {
             used: AtomicBool::new(false),
             asked_ms: AtomicU64::new(0),
             queued_ms: AtomicU64::new(0),
+            asked_frame: AtomicU64::new(u64::MAX),
+            fronted: AtomicBool::new(false),
             colour_first,
         }
     }
@@ -369,7 +473,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // thread could find `used` set and the time not yet.)
         let first = p.asked_ms.load(Ordering::Relaxed) == 0
             && p.asked_ms.compare_exchange(0, stamp(), Ordering::Relaxed, Ordering::Relaxed).is_ok();
+        let frame = crate::frame::current();
+        if first {
+            p.asked_frame.store(frame, Ordering::Relaxed);
+        }
         start(p, REQUESTED);
+        if !first && request_front() {
+            ask_again(p, frame);
+        }
         wait(p, crate::frame::current(), first);
     }
     p.made.get()?.as_ref()
@@ -689,6 +800,14 @@ struct Queue {
     /// ([`colour_first_targets`]): after the passes over the screen, before
     /// [`Queue::requested`]. Empty with the switch off.
     colour: VecDeque<Arc<Pending>>,
+    /// Requested ones the frame asks for now ([`request_front`]): taken
+    /// after the passes over the screen and before [`Queue::colour`] and
+    /// [`Queue::requested`], the colour-and-depth ones first; one take in
+    /// [`FRONT_RUN`] + 1 goes to those behind while both have work
+    /// (`front_run`: takes in a row from the front). Empty with the switch off.
+    front_colour: VecDeque<Arc<Pending>>,
+    front: VecDeque<Arc<Pending>>,
+    front_run: u32,
 }
 
 impl Queue {
@@ -700,12 +819,20 @@ impl Queue {
             slow_now: 0,
             requested: VecDeque::new(),
             colour: VecDeque::new(),
+            front_colour: VecDeque::new(),
+            front: VecDeque::new(),
+            front_run: 0,
         }
     }
 
-    /// Whether nothing requested waits in either lane.
+    /// Whether nothing requested waits in any lane.
     fn none_requested(&self) -> bool {
-        self.requested.is_empty() && self.colour.is_empty()
+        self.requested.is_empty() && self.colour.is_empty() && self.front.is_empty() && self.front_colour.is_empty()
+    }
+
+    /// The front lanes' length, and that of the requested lanes behind them.
+    fn lengths(&self) -> (usize, usize) {
+        (self.front.len() + self.front_colour.len(), self.requested.len() + self.colour.len())
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -715,6 +842,12 @@ impl Queue {
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
+        self.place(p, priority, slow, request_front())
+    }
+
+    /// As [`Queue::push_as`]; `front` is [`request_front`]: one queued at
+    /// creation that a draw now asks for goes in a front lane.
+    fn place(&mut self, p: &Arc<Pending>, priority: u8, slow: bool, front: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -722,6 +855,19 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && front && prev == EARLY {
+            // (Its entry in the early or slow lane stays, and is skipped
+            // there: no longer EARLY.)
+            p.queued_ms.store(stamp(), Ordering::Relaxed);
+            p.fronted.store(true, Ordering::Relaxed);
+            FRONTED[0].fetch_add(1, Ordering::Relaxed);
+            FRONTED_ALL.fetch_add(1, Ordering::Relaxed);
+            if p.colour_first {
+                COLOUR_FIRST.fetch_add(1, Ordering::Relaxed);
+                self.front_colour.push_back(p.clone());
+            } else {
+                self.front.push_back(p.clone());
+            }
         } else if priority == REQUESTED && p.colour_first {
             p.queued_ms.store(stamp(), Ordering::Relaxed);
             COLOUR_FIRST.fetch_add(1, Ordering::Relaxed);
@@ -737,6 +883,46 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// Moves `p`, requested and not begun, from the requested or colour lane
+    /// to the back of the matching front lane ([`request_front`]); whether
+    /// it did. Its time in the line ([`Pending::queued_ms`]) is kept.
+    fn refront(&mut self, p: &Arc<Pending>) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED || p.fronted.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (from, to) = if p.colour_first {
+            (&mut self.colour, &mut self.front_colour)
+        } else {
+            (&mut self.requested, &mut self.front)
+        };
+        // (Not there: in the lane of passes over the screen, ahead anyway.)
+        let Some(at) = from.iter().position(|q| Arc::ptr_eq(q, p)) else {
+            return false;
+        };
+        let Some(moved) = from.remove(at) else {
+            return false;
+        };
+        moved.fronted.store(true, Ordering::Relaxed);
+        to.push_back(moved);
+        true
+    }
+
+    /// The next requested pipeline outside the lane of passes over the
+    /// screen: the front lanes first ([`request_front`]), but one take in
+    /// [`FRONT_RUN`] + 1 from those behind while both have work; then the
+    /// colour lane, then the rest. Without the switch, the front lanes are
+    /// empty and this is the colour lane, then the rest.
+    fn take_requested(&mut self) -> Option<Arc<Pending>> {
+        let fronts = !self.front_colour.is_empty() || !self.front.is_empty();
+        let behind = !self.colour.is_empty() || !self.requested.is_empty();
+        if fronts && !(behind && self.front_run >= FRONT_RUN) {
+            self.front_run = self.front_run.saturating_add(1);
+            return self.front_colour.pop_front().or_else(|| self.front.pop_front());
+        }
+        self.front_run = 0;
+        self.colour.pop_front().or_else(|| self.requested.pop_front())
+    }
+
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
@@ -744,11 +930,7 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self
-                .colour
-                .pop_front()
-                .or_else(|| self.requested.pop_front())
-                .or_else(|| unclaimed(&mut self.early));
+            p = self.take_requested().or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -777,13 +959,15 @@ impl Queue {
     }
 
     /// When the oldest requested pipeline no worker has taken was queued
-    /// ([`FRONT_MS`]), of either lane.
+    /// ([`FRONT_MS`]), of any of the requested lanes.
     fn front_ms(&self) -> u64 {
         let of = |list: &VecDeque<Arc<Pending>>| list.front().map_or(0, |p| p.queued_ms.load(Ordering::Relaxed));
-        match (of(&self.colour), of(&self.requested)) {
-            (0, other) | (other, 0) => other,
-            (a, b) => a.min(b),
-        }
+        [&self.front_colour, &self.front, &self.colour, &self.requested]
+            .into_iter()
+            .map(of)
+            .filter(|&ms| ms != 0)
+            .min()
+            .unwrap_or(0)
     }
 }
 
@@ -811,6 +995,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
         // alone: it would leave the pipeline to nobody.)
         AVAILABLE.notify_all();
         FRONT_MS.store(queue.front_ms(), Ordering::Relaxed);
+        // (Only a push makes it fronted here, under this lock.)
+        if p.fronted.load(Ordering::Relaxed) && priority == REQUESTED {
+            let lengths = queue.lengths();
+            drop(queue);
+            fronted_said(lengths.0, lengths.1);
+        }
     }
 }
 
@@ -1006,6 +1196,7 @@ fn drained() {
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             colour_first = COLOUR_FIRST.load(Ordering::Relaxed),
+            fronted = FRONTED_ALL.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -1242,6 +1433,111 @@ mod tests {
         assert!(queue.take_slow().is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &depth));
         assert_eq!(queue.front_ms(), 0);
+        assert!(Arc::ptr_eq(&queue.take_slow().unwrap(), &slow));
+    }
+
+    /// With `VICTORY_PIPELINE_REQUEST_FRONT`, a pipeline queued at creation
+    /// (early or slow) that a draw asks for goes before requested ones asked
+    /// for earlier, and its entry in the loading lanes is skipped; without
+    /// it, it goes to the back of the line as before.
+    #[test]
+    fn pipelines_queued_at_creation_go_to_the_front_when_asked_for() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        for front in [false, true] {
+            let (asked, early, slow) = (new(), new(), new());
+            let mut queue = Queue::new();
+            assert_eq!(queue.place(&early, EARLY, false, front), Some(true));
+            assert_eq!(queue.place(&slow, EARLY, true, front), Some(true));
+            assert_eq!(queue.place(&asked, REQUESTED, false, front), Some(true));
+            // The world's first frame: the slow one (the exposure pass) is asked for.
+            assert_eq!(queue.place(&slow, REQUESTED, true, front), Some(false));
+            assert_eq!(slow.fronted.load(Ordering::Relaxed), front);
+            assert_eq!(queue.place(&slow, REQUESTED, true, front), None);
+            let order = if front { [&slow, &asked] } else { [&asked, &slow] };
+            for p in order {
+                assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), p));
+            }
+            assert!(!slow.was_slow.load(Ordering::Relaxed));
+            assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
+            assert!(queue.pop(false, 1).is_none(), "the slow lane's entry of the promoted one is skipped");
+            assert_eq!(queue.slow_now, 0);
+            assert!(queue.none_requested());
+        }
+    }
+
+    /// A requested pipeline asked for again in a later frame moves to the
+    /// front lanes once; colour-and-depth ones still go first there and
+    /// behind; one a worker has begun, or a pass over the screen, stays.
+    #[test]
+    fn pipelines_asked_for_again_go_before_the_rest() {
+        let of = |colour_first: bool, screen: bool| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.colour_first = colour_first;
+            p.screen = screen;
+            Arc::new(p)
+        };
+        let (once, depth, gbuffer, new_gbuffer, begun, screen) =
+            (of(false, false), of(false, false), of(true, false), of(true, false), of(false, false), of(false, true));
+        let mut queue = Queue::new();
+        assert_eq!(queue.place(&begun, REQUESTED, false, true), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &begun));
+        for p in [&once, &depth, &gbuffer, &new_gbuffer] {
+            assert_eq!(queue.place(p, REQUESTED, false, true), Some(true));
+            assert!(!p.fronted.load(Ordering::Relaxed));
+        }
+        // The next frame asks for the depth and G-buffer ones again, not `once`.
+        assert!(queue.refront(&depth));
+        assert!(queue.refront(&gbuffer));
+        assert!(!queue.refront(&depth), "once only");
+        assert!(!queue.refront(&begun), "a worker has it");
+        if screens_first() {
+            assert_eq!(queue.place(&screen, REQUESTED, false, true), Some(true));
+            assert!(!queue.refront(&screen), "ahead anyway");
+            assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &screen));
+        }
+        assert_eq!(queue.lengths(), (2, 2));
+        for p in [&gbuffer, &depth, &new_gbuffer, &once] {
+            assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), p));
+        }
+        assert!(queue.pop(false, 1).is_none());
+        // Who moves: requested, not fronted, first asked for in an earlier frame.
+        assert!(fronts_again(false, REQUESTED, 4, 5));
+        assert!(!fronts_again(false, REQUESTED, 5, 5));
+        assert!(!fronts_again(false, REQUESTED, u64::MAX, 5));
+        assert!(!fronts_again(true, REQUESTED, 4, 5));
+        assert!(!fronts_again(false, MAKING, 4, 5));
+        assert!(!fronts_again(false, EARLY, 4, 5));
+    }
+
+    /// The front lanes do not starve the line behind them: one take in
+    /// `FRONT_RUN + 1` goes there while both have work; the front of the line
+    /// and the extra threads see the front lanes too.
+    #[test]
+    fn the_front_lanes_leave_a_share_to_the_line_behind() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let fronts: Vec<_> = (0..5).map(|_| new()).collect();
+        let behind: Vec<_> = (0..2).map(|_| new()).collect();
+        let slow = new();
+        let mut queue = Queue::new();
+        assert_eq!(queue.place(&slow, EARLY, true, true), Some(true));
+        for p in &behind {
+            assert_eq!(queue.place(p, REQUESTED, false, true), Some(true));
+            p.queued_ms.store(50, Ordering::Relaxed);
+        }
+        for p in &fronts {
+            assert_eq!(queue.place(p, EARLY, false, true), Some(true));
+            assert_eq!(queue.place(p, REQUESTED, false, true), Some(false));
+        }
+        fronts[0].queued_ms.store(40, Ordering::Relaxed);
+        assert_eq!(queue.front_ms(), 40);
+        assert!(queue.take_slow().is_none());
+        assert_eq!(FRONT_RUN, 3);
+        let order = [&fronts[0], &fronts[1], &fronts[2], &behind[0], &fronts[3], &fronts[4], &behind[1]];
+        for p in order {
+            assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), p));
+        }
+        assert_eq!(queue.front_ms(), 0);
+        assert!(queue.none_requested());
         assert!(Arc::ptr_eq(&queue.take_slow().unwrap(), &slow));
     }
 

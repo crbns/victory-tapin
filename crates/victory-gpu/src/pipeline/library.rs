@@ -732,6 +732,10 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            // keys on the slow list as saved, and those taken off it this
+            // run (`VICTORY_SLOW_FORGET=1`).
+            slow_listed = slow.len(),
+            slow_forgotten = SLOW_FORGOTTEN.load(Ordering::Relaxed),
             // count/sum ms/longest ms of the calls that load from the
             // library, make after a miss, and make without the library
             // (static samplers); with `VICTORY_PIPELINE_SAMPLER_TABLE=1`
@@ -824,17 +828,86 @@ pub(crate) fn slow(key: &str) -> bool {
     slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
 }
 
+/// `VICTORY_SLOW_FORGET=1` (off by default): a key comes off the slow list
+/// when its pipeline is made (or loaded from the library) in less than
+/// [`SLOW_MS`]; the list is saved without it at the next save.
+///
+/// Why (notes\black-intro-20261127.md): a key went on the list for good
+/// after one cold compile of just over a second on busy workers (the
+/// title's auto-exposure computes 47d8c225abfcb246 and fdce2a0a9fb1521a,
+/// 1,037 and 1,841 ms on the first run after a re-translation), and stayed
+/// there when the library loaded them in about 4 ms from then on. Listed,
+/// they were not made during loading (the slow lane) and were dropped for
+/// 27-153 s after the world's first frame: a black world.
+fn slow_forget() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SLOW_FORGET").is_some_and(|v| v == "1");
+        if on {
+            // (Not under the list's lock: `note_time` asks this first.)
+            let listed = slow_ones().as_ref().map_or(0, |s| s.len());
+            tracing::info!(
+                listed,
+                "keys come off the slow pipeline list when made in under {SLOW_MS} ms (VICTORY_SLOW_FORGET)"
+            );
+        }
+        on
+    })
+}
+
+/// Keys taken off the slow list this run ([`slow_forget`]).
+pub(crate) static SLOW_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
 /// The title pipeline with `key` took `ms` to make.
 pub(crate) fn note_time(key: &str, ms: u64) {
-    if ms < SLOW_MS {
+    // The list's lock only where it can change: a slow make, or any make
+    // with the switch on (asked before the lock is taken).
+    let forget = ms < SLOW_MS && slow_forget();
+    if ms < SLOW_MS && !forget {
         return;
     }
     let mut slow = slow_ones();
-    let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
+    let what = noted(slow.get_or_insert_default(), key, ms, forget);
+    drop(slow);
+    match what {
+        Noted::Same => {}
+        // With the next save of the early list.
+        Noted::Longer => USED_CHANGED.store(true, Ordering::Relaxed),
+        Noted::Forgotten(was) => {
+            SLOW_FORGOTTEN.fetch_add(1, Ordering::Relaxed);
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::debug!(key, ms, was, "off the slow pipeline list (VICTORY_SLOW_FORGET)");
+        }
+    }
+}
+
+/// What [`noted`] did to the slow list.
+#[derive(Debug, PartialEq, Eq)]
+enum Noted {
+    /// Nothing changed.
+    Same,
+    /// The key is listed with the new time (new, or longer than before).
+    Longer,
+    /// The key was listed with this time and is not any more.
+    Forgotten(u64),
+}
+
+/// Notes in the slow list `slow` a make of `key` that took `ms`: a time of
+/// [`SLOW_MS`] or more lists the key with the longest time seen; a shorter
+/// one takes it off when `forget` ([`slow_forget`]).
+fn noted(slow: &mut std::collections::HashMap<String, u64>, key: &str, ms: u64, forget: bool) -> Noted {
+    if ms < SLOW_MS {
+        return match forget.then(|| slow.remove(key)).flatten() {
+            Some(was) => Noted::Forgotten(was),
+            None => Noted::Same,
+        };
+    }
+    let known = slow.entry(key.to_owned()).or_insert(0);
     if ms > *known {
         *known = ms;
-        // With the next save of the early list.
-        USED_CHANGED.store(true, Ordering::Relaxed);
+        Noted::Longer
+    } else {
+        Noted::Same
     }
 }
 
@@ -881,6 +954,30 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A make of a second or more lists the key with the longest time; a
+    /// quicker one takes it off only with `VICTORY_SLOW_FORGET`, and a key
+    /// never listed stays off.
+    #[test]
+    fn slow_keys_come_off_the_list_when_made_quickly() {
+        let mut slow = std::collections::HashMap::new();
+        assert_eq!(noted(&mut slow, "a", 1037, false), Noted::Longer);
+        assert_eq!(noted(&mut slow, "a", 1010, false), Noted::Same);
+        assert_eq!(noted(&mut slow, "a", 1841, true), Noted::Longer);
+        assert_eq!(slow.get("a"), Some(&1841));
+        // Loaded from the library in 4 ms: kept without the switch.
+        assert_eq!(noted(&mut slow, "a", 4, false), Noted::Same);
+        assert_eq!(slow.get("a"), Some(&1841));
+        // With it, off the list; a second quick make changes nothing.
+        assert_eq!(noted(&mut slow, "a", 4, true), Noted::Forgotten(1841));
+        assert!(!slow.contains_key("a"));
+        assert_eq!(noted(&mut slow, "a", 4, true), Noted::Same);
+        assert_eq!(noted(&mut slow, "b", SLOW_MS - 1, true), Noted::Same);
+        assert!(slow.is_empty());
+        // A cold compile lists it again.
+        assert_eq!(noted(&mut slow, "a", SLOW_MS, true), Noted::Longer);
+        assert_eq!(slow.get("a"), Some(&SLOW_MS));
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
