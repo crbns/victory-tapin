@@ -488,6 +488,14 @@ fn depth_format_of(format: u8) -> Option<DXGI_FORMAT> {
 /// `FACE` 0 only (taken as counter-clockwise front faces, as the hardware
 /// defines it; one capture, a pass over the screen drawn that way round
 /// with back faces culled, agrees).
+/// `VICTORY_PIPELINE_PIECES_NO_BLEND=1`, read once, off by default, only
+/// with `VICTORY_PIPELINE_PIECES=1`: graphics pipelines from pieces with
+/// blending on any target are refused ([`state_of`]).
+fn no_blend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_PIECES_NO_BLEND").is_ok_and(|v| v == "1"))
+}
+
 fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
     let r: &Registers = &g.registers;
     let mut s = GraphicsState::default();
@@ -656,6 +664,14 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
         ) == first
     });
     s.blend.IndependentBlendEnable = (!same).into();
+    // `VICTORY_PIPELINE_PIECES_NO_BLEND=1`: a blended pipeline (glass,
+    // decals, particles: the draws fox never had, as both creation methods
+    // failed there) is refused, so the title goes without it as before the
+    // pieces, while the opaque ones are still made. The bisect of fox2's
+    // frosted windows and tinted surfaces (2026-11-27).
+    if no_blend() && s.blend.RenderTarget.iter().any(|t| t.BlendEnable.as_bool()) {
+        return Err("a blended pipeline (VICTORY_PIPELINE_PIECES_NO_BLEND)");
+    }
 
     // PA_SU_SC_MODE_CNTL: cull front (bit 0), cull back (1), FACE (2);
     // every other bit as in all calls seen (filled polygons, no offset in

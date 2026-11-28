@@ -231,6 +231,36 @@ fn parse_violet(set: &str) -> Violet {
     }
 }
 
+/// `VICTORY_AMBIENT_FLOOR=<share>`: the estimate in `raise` is no less than
+/// `share` of the screen's slow mean (the light all visible surfaces send
+/// out, the sky among them outdoors), times the level and the creases'
+/// shading. Unset or 0: no floor (as before). The estimate weighs the cells
+/// by their nearness, so a place under a house sees mostly the dark
+/// underside around it and is lit by little more than that: fox2's black
+/// porches and walls in shade (2026-11-27). 0.5 to 1 are the values to try.
+fn lift() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_share(&std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default()))
+}
+
+/// `VICTORY_AMBIENT_MOST=<multiple>`: what the title's resolve left (the
+/// sky's light where its rays found nothing) is bounded by this multiple of
+/// the estimate (unset: 4, as before). The bound is there for the blocks of
+/// other memory the probes held; in shade it also cuts the sky's light down
+/// to 4x a dark estimate. A larger bound lets the sky's light through there.
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = parse_share(&std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default());
+        if v > 0.0 { v } else { 4.0 }
+    })
+}
+
+/// A positive finite number, else 0.
+fn parse_share(set: &str) -> f32 {
+    set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
 fn violet() -> Violet {
     static SET: OnceLock<Violet> = OnceLock::new();
     *SET.get_or_init(|| parse_violet(&std::env::var("VICTORY_AMBIENT_VIOLET").unwrap_or_default()))
@@ -264,6 +294,9 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     // `VICTORY_AMBIENT_VIOLET` ([`Violet::word`]): 0 drop, 1 keep, 2 magenta, 3 grey.
     float violet;
+    // `VICTORY_AMBIENT_FLOOR` ([`lift`]): the estimate is no less than this
+    // share of the screen's slow mean (0: no floor).
+    float lift;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -507,6 +540,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // `VICTORY_AMBIENT_FLOOR`: a covered place whose surroundings on screen
+    // are dark (the underside of a house, a porch, a car's side in shade)
+    // gets no less than a share of what the whole screen sends out (the
+    // sunlit ground and the sky outdoors, the room indoors), shaded by its
+    // creases. Sunlit surfaces keep the sun's light on top, so they change
+    // little; a dark room's mean is low, so it stays dark.
+    if (lift > 0.0) found = max(found, cells[CELLS].rgb * lift * level * open);
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -771,6 +811,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 level,
                 constant,
                 violet = ?violet(),
+                floor = lift(),
+                most = most(),
                 "a stand-in for the indirect light"
             );
         }
@@ -786,10 +828,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = violet().word().to_bits();
+    words[13] = lift().to_bits();
     let l = &list.list;
     let metered = crate::host::cardmeter::inside(list);
     // SAFETY: an open list with the heap of the views set; the title's
@@ -879,6 +922,21 @@ mod tests {
         // The root signature and the words sent agree on 16 constants (13 used, the
         // constant buffer padded to whole rows of four).
         assert!(SOURCE.contains("num32BitConstants=16"));
+    }
+
+    #[test]
+    fn floor_and_most_settings() {
+        assert_eq!(parse_share(""), 0.0);
+        assert_eq!(parse_share("0.5"), 0.5);
+        assert_eq!(parse_share(" 1 "), 1.0);
+        assert_eq!(parse_share("-1"), 0.0);
+        assert_eq!(parse_share("nan"), 0.0);
+        assert_eq!(parse_share("x"), 0.0);
+        // The floor is word 13 of the constants, after `violet`.
+        assert!(SOURCE.contains("float violet;"));
+        assert!(SOURCE.contains("float lift;"));
+        let at = |name: &str| SOURCE.find(name).unwrap();
+        assert!(at("float violet;") < at("float lift;"));
     }
 
     #[test]

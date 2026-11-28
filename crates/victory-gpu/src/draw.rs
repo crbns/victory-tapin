@@ -545,6 +545,9 @@ pub(crate) struct State {
     /// of the blocks this list has seen written into it.
     sampler_tail: Option<crate::pipeline::host::SamplerTail>,
     sampler_seen: usize,
+    /// Why the last [`State::prepare_for`] (or [`State::bind`]) said no,
+    /// for `VICTORY_DROP_WHY` ([`drop_why`]); empty while nothing failed.
+    drop_reason: &'static str,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1092,6 +1095,60 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_DROP_WHY=1` (read once, off by default, release builds too): the
+/// draws counted in [`DROPPED`] are also counted by why and by title
+/// pipeline ([`State::note_drop_why`]), and every five seconds the frame
+/// line is followed by the most dropped ([`log_drop_why`]). Asked for by the
+/// lime vehicles of fox2 (logs\20261127-163606: a lime car for 90 s with no
+/// pipeline being made and about 100 draws a frame dropped): which pipeline,
+/// and whether it failed, is still being made, or did not bind. Costs one
+/// lock per dropped draw while on; nothing while off.
+pub(crate) fn drop_why() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DROP_WHY").is_ok_and(|v| v == "1"))
+}
+
+/// Dropped draws by (why, title pipeline): the text naming them (made at the
+/// first drop, while the pipeline is surely alive) and the count since the
+/// last [`log_drop_why`].
+type DropWhy = std::collections::HashMap<(&'static str, usize), (String, u64)>;
+static DROP_WHY: std::sync::Mutex<Option<DropWhy>> = std::sync::Mutex::new(None);
+
+/// Called with the frame line (every second, `frames` frames since the last
+/// call): every five seconds, logs the `top` most dropped (why, pipeline)
+/// of the frames since and starts the counts again (`VICTORY_DROP_WHY=1`;
+/// nothing otherwise).
+pub(crate) fn log_drop_why(frames: f64, top: usize) {
+    if !drop_why() {
+        return;
+    }
+    static SINCE: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
+    let frames = {
+        let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        let (began, counted) = since.get_or_insert_with(|| (std::time::Instant::now(), 0.0));
+        *counted += frames;
+        if began.elapsed() < std::time::Duration::from_secs(5) {
+            return;
+        }
+        let frames = *counted;
+        *since = Some((std::time::Instant::now(), 0.0));
+        frames
+    };
+    let taken = DROP_WHY.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut rows: Vec<(String, u64)> = taken.into_iter().flatten().map(|(_, v)| v).collect();
+    rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total: u64 = rows.iter().map(|r| r.1).sum();
+    let frames = frames.max(1.0);
+    tracing::info!(
+        "dropped draws by why (VICTORY_DROP_WHY): {:.1}/frame over {} (why, pipeline) pairs; the most:",
+        total as f64 / frames,
+        rows.len()
+    );
+    for (text, n) in rows.into_iter().take(top) {
+        tracing::info!("  dropped {:.1}/frame: {text}", n as f64 / frames);
+    }
+}
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -1796,11 +1853,14 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
+        self.drop_reason = "";
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            self.drop_reason = "no host pipeline";
             return false;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            self.drop_reason = "another kind of pipeline";
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -1808,6 +1868,9 @@ impl State {
             once!("a rectangle pipeline drawn with another topology");
         }
         if !self.bind(list, p, false) {
+            if self.drop_reason.is_empty() {
+                self.drop_reason = "bind";
+            }
             return false;
         }
         let l = &list.list;
@@ -1841,6 +1904,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                self.drop_reason = "index buffer without a host copy";
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -1997,9 +2061,11 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                self.drop_reason = "descriptor table without free slots";
                 return false;
             }
             if !self.sampler_table(list, stage, compute) {
+                self.drop_reason = "sampler table without room";
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -2021,6 +2087,7 @@ impl State {
                 };
                 let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                    self.drop_reason = "by-address views without a view heap";
                     return false;
                 };
                 Some(ready)
@@ -2124,6 +2191,7 @@ impl State {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
                         if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                            self.drop_reason = "root view the title did not set";
                             return false;
                         }
                         continue;
@@ -2136,6 +2204,7 @@ impl State {
                         });
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                            self.drop_reason = "root SRV table";
                             return false;
                         }
                         continue;
@@ -2187,6 +2256,7 @@ impl State {
                     }
                 };
                 if !self.root_uav(list, address, param, compute, writes) {
+                    self.drop_reason = "root UAV";
                     return false;
                 }
             }
@@ -4377,6 +4447,8 @@ impl State {
         self.pass_at(list, None, false);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // (`prepare_for` clears this when it is reached.)
+        self.drop_reason = "mesh dispatch left out (mesh test or kept list)";
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -4406,6 +4478,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_drop_why(true);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4868,6 +4941,9 @@ impl State {
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        if ready && !ran {
+            self.drop_reason = "rectangles not expanded";
+        }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -4902,6 +4978,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_drop_why(false);
             self.note_unbuilt("draw", [vertices, instances, 1]);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -4929,6 +5006,41 @@ impl State {
             return;
         }
         crate::streamline::before_target_draw(list, target as This, p, triangle);
+    }
+
+    /// `VICTORY_DROP_WHY=1` ([`drop_why`]): counts this dropped draw (or mesh
+    /// dispatch) by why it was dropped and by title pipeline, named once
+    /// with its shaders, the state of its host pipeline, and the targets the
+    /// draw had (count, the first one's size and format, depth or not).
+    /// [`log_drop_why`] prints the most dropped every five seconds.
+    fn note_drop_why(&self, mesh: bool) {
+        if !drop_why() {
+            return;
+        }
+        let why = if self.drop_reason.is_empty() { "prepared, then not run" } else { self.drop_reason };
+        let mut store = DROP_WHY.lock().unwrap_or_else(|e| e.into_inner());
+        let store = store.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(entry) = store.get_mut(&(why, self.pipeline)) {
+            entry.1 += 1;
+            return;
+        }
+        if store.len() >= 4096 {
+            return;
+        }
+        let first = self.targets.first().and_then(|&t| crate::resource::host_resource(t as This)).map(|texture| {
+            // SAFETY: `texture` is a live host resource held by its title resource.
+            let d = unsafe { texture.GetDesc() };
+            format!("{}x{} {:?}", d.Width, d.Height, d.Format)
+        });
+        let text = format!(
+            "{}{why}: {}; {} targets{}{}",
+            if mesh { "mesh, " } else { "" },
+            crate::pipeline::drop_text(self.pipeline as This),
+            self.targets.len(),
+            first.map(|f| format!(" (first {f})")).unwrap_or_default(),
+            if self.depth != 0 { " + depth" } else { "" },
+        );
+        store.insert((why, self.pipeline), (text, 1));
     }
 
     /// With `VICTORY_PIPELINE_PIECES=1`: names once per pipeline from pieces
@@ -5326,6 +5438,9 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
+        if lost {
+            self.drop_reason = "indexed rectangles";
+        }
         let ran = !lost && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -5341,6 +5456,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.note_drop_why(false);
             self.note_unbuilt("indexed", [indices, instances, 1]);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);

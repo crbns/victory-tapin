@@ -601,6 +601,22 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// `VICTORY_DROP_WHY` (`draw::drop_why`): a title pipeline in words, for the
+/// dropped-draw lines: the state of its host pipeline ("made", "being made",
+/// a stage that did not translate, "refused", "left out on purpose"), its
+/// stages by the title's hashes, and "from pieces" for one made from pieces.
+#[cfg(windows)]
+pub(crate) fn drop_text(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline set".to_owned();
+    }
+    let p = pipeline(this);
+    let state = make::missing(&p.host).unwrap_or_else(|| "made".to_owned());
+    let stages: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.title_hash())).collect();
+    let pieces = p.shaders.iter().any(|s| s.program.is_some());
+    format!("[{state}] {}{}", stages.join(", "), if pieces { " (from pieces)" } else { "" })
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
