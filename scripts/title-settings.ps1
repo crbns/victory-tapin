@@ -1,5 +1,5 @@
 # title-settings.ps1 - read or change the title's own settings file (the game's settings.xml, which the
-# title reads at start and writes back). Used by scripts\play-8gb.ps1; safe to run by hand while the game is closed.
+# title reads at start and writes back). Used by scripts\play-tapin.ps1; safe to run by hand while the game is closed.
 #
 #   powershell -File scripts\title-settings.ps1                     show the output size and upscaler quality, plus the knobs
 #   powershell -File scripts\title-settings.ps1 -Width 1920 -Height 1080

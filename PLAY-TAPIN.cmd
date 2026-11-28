@@ -1,12 +1,12 @@
 @echo off
-rem Starts your own copy of the title with this fork's low-memory settings (scripts\play-8gb.ps1).
-rem   PLAY-8GB.cmd                                   asks for your game_scarlett_master.exe once and remembers it
-rem   PLAY-8GB.cmd "D:\MyDump\game_scarlett_master.exe" [more play-8gb.ps1 options, e.g. -Fps 30 -NoRebar]
-rem The path you give is kept in play-8gb-exe.txt next to this file (git-ignored); delete it to be asked again.
-rem A game_scarlett_master.exe in this folder is found by itself. Extra switches: scripts\play-8gb.ps1 -More.
+rem Starts your own copy of the title with this fork's low-memory settings (scripts\play-tapin.ps1).
+rem   PLAY-TAPIN.cmd                                   asks for your game_scarlett_master.exe once and remembers it
+rem   PLAY-TAPIN.cmd "D:\MyDump\game_scarlett_master.exe" [more play-tapin.ps1 options, e.g. -Fps 30 -NoRebar]
+rem The path you give is kept in play-tapin-exe.txt next to this file (git-ignored); delete it to be asked again.
+rem A game_scarlett_master.exe in this folder is found by itself. Extra switches: scripts\play-tapin.ps1 -More.
 setlocal
 set "HERE=%~dp0"
-set "EXEFILE=%HERE%play-8gb-exe.txt"
+set "EXEFILE=%HERE%play-tapin-exe.txt"
 set "GAMEEXE="
 if not "%~1"=="" (
     set "GAMEEXE=%~1"
@@ -34,6 +34,6 @@ set REST=%REST% %1
 shift
 goto collect
 :run
-powershell -NoProfile -ExecutionPolicy Bypass -File "%HERE%scripts\play-8gb.ps1" -Exe "%GAMEEXE%" %REST%
+powershell -NoProfile -ExecutionPolicy Bypass -File "%HERE%scripts\play-tapin.ps1" -Exe "%GAMEEXE%" %REST%
 if errorlevel 1 pause
 endlocal

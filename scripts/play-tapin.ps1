@@ -1,12 +1,12 @@
 # Starts your own copy of the title with the low-memory settings this fork is tested with on an 8 GB card
 # (RTX 3070 8 GB, Ryzen 9 3900X, 32 GB): Series S profile, 1920x1080 output with the title's own upscaler, no DLSS.
 #
-#   .\scripts\play-8gb.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
-#   .\scripts\play-8gb.ps1 -Exe ... -Fps 30                    frames begin every 1/30 s (the title's own rate)
-#   .\scripts\play-8gb.ps1 -Exe ... -NoRebar                   leave out the Resizable BAR buffers (VICTORY_WC_BAR)
-#   .\scripts\play-8gb.ps1 -Exe ... -Stats                     a memory and texture-queue line in the log every 5 s
-#   .\scripts\play-8gb.ps1 -Exe ... -TitleSettings keep        do not touch the title's own settings.xml
-#   .\scripts\play-8gb.ps1 -Exe ... -More @{VICTORY_XMEM_USED='title'}   add or override switches ('' unsets one)
+#   .\scripts\play-tapin.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+#   .\scripts\play-tapin.ps1 -Exe ... -Fps 30                    frames begin every 1/30 s (the title's own rate)
+#   .\scripts\play-tapin.ps1 -Exe ... -NoRebar                   leave out the Resizable BAR buffers (VICTORY_WC_BAR)
+#   .\scripts\play-tapin.ps1 -Exe ... -Stats                     a memory and texture-queue line in the log every 5 s
+#   .\scripts\play-tapin.ps1 -Exe ... -TitleSettings keep        do not touch the title's own settings.xml
+#   .\scripts\play-tapin.ps1 -Exe ... -More @{VICTORY_XMEM_USED='title'}   add or override switches ('' unsets one)
 #
 # What each switch does is described in a comment where the code reads it (search the crates for its name), and
 # README.md lists the important ones. Build first (README), or let this script build once. Run it from a normal
@@ -173,7 +173,7 @@ if ($TitleSettings -eq 'apply') {
 }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
-$log = Join-Path $logs ('8gb-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+$log = Join-Path $logs ('tapin-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"

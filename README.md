@@ -1,4 +1,4 @@
-# VIctory-8GB
+# victory-tapin
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), the compatibility layer that runs an Xbox Series
 title natively on Windows from files **you** supply, built for **cards with little video memory: 8 GB and
@@ -214,25 +214,25 @@ its folder. No game files come with this repository.
 with C++", then in PowerShell:
 
 ```powershell
-git clone <this repository's URL> VIctory-8GB
-cd VIctory-8GB
+git clone <this repository's URL> victory-tapin
+cd victory-tapin
 cargo build --release -p victory
 ```
 
 The launcher also builds it by itself the first time, if `target\release\victory.exe` is missing.
 
-**2. Start it.** Either double-click `PLAY-8GB.cmd` (it asks once for the path of your
-`game_scarlett_master.exe` and remembers it in `play-8gb-exe.txt`), or in PowerShell:
+**2. Start it.** Either double-click `PLAY-TAPIN.cmd` (it asks once for the path of your
+`game_scarlett_master.exe` and remembers it in `play-tapin-exe.txt`), or in PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\play-8gb.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+powershell -ExecutionPolicy Bypass -File scripts\play-tapin.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
 ```
 
 Put the path to **your** `game_scarlett_master.exe` there. Run it from a normal window, not as administrator.
 The first start translates every shader and makes the pipelines (several minutes, and stutter until it is done);
 the second start stores the static-sampler pipelines; from the third on they load.
 
-Options of `scripts\play-8gb.ps1`:
+Options of `scripts\play-tapin.ps1`:
 
 | Option | What it does |
 |---|---|
@@ -267,7 +267,7 @@ settings of the 12 GB and larger cards they were made for.
 
 ## The switches of the low-memory set
 
-`scripts\play-8gb.ps1` sets about a hundred switches; this is what they amount to. The base set (the line all
+`scripts\play-tapin.ps1` sets about a hundred switches; this is what they amount to. The base set (the line all
 forks of trustno1-coder/VIctory-NVIDIA start from) and Kemerd's fast set (parallel submission, pipelines from the
 title's pieces, streaming and staging cuts) are taken as they are and listed in the script. On top of them:
 
