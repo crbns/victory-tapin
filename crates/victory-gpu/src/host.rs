@@ -4655,6 +4655,8 @@ mod font;
 mod fsr_fg_present;
 mod lean;
 mod menu;
+/// The corner box's text and its painting on the CPU, for `crate::capture`'s timed pictures.
+pub(crate) use menu::{burn_stats, stats_text};
 mod panel;
 mod place;
 mod send;

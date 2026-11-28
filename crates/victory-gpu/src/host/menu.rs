@@ -131,11 +131,28 @@ fn fps_line() -> Option<String> {
     if super::panel::shown().load(Ordering::Relaxed) {
         return None;
     }
+    stats_text()
+}
+
+/// The text of the frame-rate line (the box in the top left corner), shown
+/// or not: also what the timed pictures of `VICTORY_SHOTS` are given
+/// (`crate::capture`). `None` before the meter's first second.
+pub(crate) fn stats_text() -> Option<String> {
     let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+    stats_text_of(
+        fps,
+        crate::streamline::shown_per_frame(),
+        crate::pipeline::making(),
+        &crate::loading::lines(),
+    )
+}
+
+/// [`stats_text`] over given numbers, apart from it so tests need no globals.
+fn stats_text_of(fps: f64, per: u32, making: u64, loading: &str) -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    let mut line = match crate::streamline::shown_per_frame() {
+    let mut line = match per {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
     };
@@ -144,7 +161,6 @@ fn fps_line() -> Option<String> {
     // picture with this count up is the cache warming, not a fault (run 10:
     // 600 queued at world entry after a translator change, a black screen
     // for about a minute).
-    let making = crate::pipeline::making();
     if making > 0 {
         line.push_str(&format!("\nSHADERS: {making}"));
     }
@@ -153,8 +169,30 @@ fn fps_line() -> Option<String> {
     // is four atomic loads): directstorage rate and queue, textures waiting
     // for upload, uploads in flight. they are part of this line, so
     // VICTORY_FPS_LINE=0 and the stats panel hide them with it.
-    line.push_str(&crate::loading::lines());
+    line.push_str(loading);
     Some(line)
+}
+
+/// Paints the corner box of `text` (lines split at '\n') into 8-bit RGB
+/// rows (`width * height` pixels, 3 bytes each, no padding) at its top left,
+/// as [`Menu::draw`] copies it onto the screen: white dots on black, `RIM`
+/// around, each dot `scale` pixels a side. Clipped to the picture.
+pub(crate) fn burn_stats(text: &str, rgb: &mut [u8], width: u32, height: u32, scale: u32) {
+    let lines: Vec<String> = text.split('\n').map(String::from).collect();
+    let scale = scale.max(1);
+    // as wide as its longest line (the screen's buffer is COLUMNS wide), as
+    // tall as its lines (that buffer is LINES tall)
+    let widest = lines.iter().map(String::len).max().unwrap_or(0) as u32;
+    let w = ((widest.min(COLUMNS) * CELL.0 + 2 * RIM) * scale).min(width);
+    let h = ((lines.len().min(LINES as usize) as u32 * CELL.1 + 2 * RIM) * scale).min(height);
+    for y in 0..h {
+        let row = (y * width) as usize * 3;
+        for x in 0..w {
+            let at = row + x as usize * 3;
+            let Some(px) = rgb.get_mut(at..at + 3) else { return };
+            px.fill(if lit(&lines, x / scale, y / scale) { 0xFF } else { 0 });
+        }
+    }
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -606,6 +644,45 @@ mod tests {
         }
         let longest = text.split('\n').map(|l| l.chars().count()).max().unwrap_or(0);
         assert!(longest <= COLUMNS as usize, "{text}");
+    }
+
+    #[test]
+    fn stats_text_is_the_corner_line() {
+        assert_eq!(stats_text_of(0.0, 1, 5, "\nTEXTURES: 3"), None);
+        assert_eq!(stats_text_of(29.96, 1, 0, ""), Some("FPS: 30.0".to_owned()));
+        assert_eq!(
+            stats_text_of(30.0, 2, 12, "\nVRAM: 7145/7405 MB"),
+            Some("FPS: 30.0  FG: 60.0\nSHADERS: 12\nVRAM: 7145/7405 MB".to_owned())
+        );
+    }
+
+    #[test]
+    fn burned_box_matches_the_screen_layout() {
+        let (width, height) = (100u32, 30u32);
+        let grey = 0x80;
+        let at = |x: u32, y: u32, w: u32| (y * w + x) as usize * 3;
+        let mut rgb = vec![grey; (width * height * 3) as usize];
+        // "F": its top row is five dots; 8 characters, one line
+        burn_stats("FPS: 1.0", &mut rgb, width, height, 1);
+        let (bw, bh) = (8 * CELL.0 + 2 * RIM, CELL.1 + 2 * RIM);
+        assert_eq!(rgb[at(0, 0, width)..][..3], [0, 0, 0], "the rim is black");
+        assert_eq!(rgb[at(RIM, RIM, width)..][..3], [0xFF; 3], "the F's first dot is white");
+        assert_eq!(rgb[at(RIM + 4, RIM, width)..][..3], [0xFF; 3]);
+        assert_eq!(rgb[at(RIM + 5, RIM, width)..][..3], [0, 0, 0], "the gap between cells");
+        assert_eq!(rgb[at(bw - 1, bh - 1, width)..][..3], [0, 0, 0], "the box's last pixel");
+        assert_eq!(rgb[at(bw, 0, width)..][..3], [grey; 3], "right of the box untouched");
+        assert_eq!(rgb[at(0, bh, width)..][..3], [grey; 3], "under the box untouched");
+        // twice the size: each dot two pixels a side
+        let mut rgb = vec![grey; (width * height * 3) as usize];
+        burn_stats("F", &mut rgb, width, height, 2);
+        for (x, y) in [(2 * RIM, 2 * RIM), (2 * RIM + 1, 2 * RIM + 1)] {
+            assert_eq!(rgb[at(x, y, width)..][..3], [0xFF; 3]);
+        }
+        assert_eq!(rgb[at(2 * (CELL.0 + 2 * RIM), 0, width)..][..3], [grey; 3]);
+        // larger than the picture: clipped, nothing written past it
+        let mut small = vec![grey; 4 * 4 * 3];
+        burn_stats("FPS: 30.0\nSHADERS: 5", &mut small, 4, 4, 3);
+        assert!(small.iter().all(|&b| b == 0), "all rim");
     }
 
     #[test]

@@ -340,6 +340,9 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// With `exchange`: four exchange dwords a console wave, two words exchanged at once
+    /// ([`exchange_join`]).
+    joined: bool,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -1484,6 +1487,17 @@ fn ticket_on() -> bool {
     std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
 }
 
+/// `VICTORY_EXCHANGE_JOIN=1`: a console wave in two host waves that exchange (group
+/// barriers, [`Lower::exchange_halves`]) gives both words of a first-lane read (whether the
+/// half has a lane, and its first lane's value) in one exchange: two group barriers, not
+/// four. Each console wave gets four exchange dwords instead of two. The same words are
+/// read, so the results are the same. Off unless asked; part of the translation (the
+/// shader cache keys on it).
+pub(super) fn exchange_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXCHANGE_JOIN").is_some_and(|v| v == "1"))
+}
+
 pub(super) fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
@@ -1761,6 +1775,8 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // (with `exchange`: four dwords a console wave, [`exchange_join`])
+        let mut joined = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
@@ -1858,7 +1874,12 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                // (four with joined exchanges: two words at once, where the
+                                // host's 32 KiB have room for them)
+                                joined = exchange_join()
+                                    && s.lds_dwords + 4 * group.div_ceil(64) + 1 <= HOST_LDS_DWORDS;
+                                let per_wave = if joined { 4 } else { 2 };
+                                s.lds_dwords += per_wave * group.div_ceil(64);
                             }
                         }
                     }
@@ -2087,6 +2108,7 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            joined,
             clane: None,
             pair: None,
             halves,
@@ -2585,8 +2607,8 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo)?;
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi)?;
+            let c = self.cur;
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves_two(c, r_lo, r_hi)?;
             let c = self.cur;
             let d0 = self
                 .s
@@ -4867,12 +4889,52 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
+        // (four dwords a console wave with joined exchanges)
+        let one = self.s.m.i32(if self.joined { 2 } else { 1 });
         let twice = self.s.m.bin(e, Bin::Shl, wave, one);
         let base = self.s.m.i32(slot);
         let v = self.s.m.bin(e, Bin::Add, base, twice);
         self.pair = Some(v);
         v
+    }
+
+    /// [`Self::exchange_halves`] of two words at once ([`exchange_join`]): one store each,
+    /// one meeting, four loads, and the meeting after the reads. Only in the plain form of
+    /// the exchange (two host waves meeting at group barriers); the other forms take the two
+    /// words one after the other, as before.
+    fn exchange_halves_two(&mut self, at: usize, a: V, b: V) -> Result<((V, V), (V, V)), Why> {
+        let plain = self.joined
+            && self.exchange.as_ref().is_some_and(|e| !e.1)
+            && !self.local
+            && self.pairs.is_none();
+        if !plain {
+            let x = self.exchange_halves(at, a)?;
+            let c = self.cur;
+            let y = self.exchange_halves(c, b)?;
+            return Ok((x, y));
+        }
+        let slot = self.exchange.as_ref().map(|e| e.0).expect("plain");
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let lds = self.s.lds();
+        let two = self.s.m.i32(2);
+        let ia = self.s.m.bin(at, Bin::Add, pair, half);
+        let ib = self.s.m.bin(at, Bin::Add, ia, two);
+        let (pa, pb) = (self.s.m.element(at, lds, ia), self.s.m.element(at, lds, ib));
+        self.s.m.store(at, pa, a);
+        self.s.m.store(at, pb, b);
+        self.group_sync(at);
+        let (one, three) = (self.s.m.i32(1), self.s.m.i32(3));
+        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        let k2 = self.s.m.bin(at, Bin::Add, pair, two);
+        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
+        let ptrs = [pair, k1, k2, k3].map(|k| self.s.m.element(at, lds, k));
+        let [a_lo, a_hi, b_lo, b_hi] = ptrs.map(|p| self.s.m.load(at, p));
+        // the slots are written again only after every thread read them
+        self.group_sync(at);
+        Ok(((a_lo, a_hi), (b_lo, b_hi)))
     }
 
     /// The console's decision of the branch closing IR block `b`, which the wave takes
@@ -4929,6 +4991,12 @@ impl<'a> Lower<'a> {
             // changes nothing of theirs.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
+            // (with `VICTORY_MASK_PHI_SAME=1`, whose proven waterfall loops leave no lane to
+            // go round again: a constant is the wave's answer as it is, and the loop is left
+            // after one pass without asking the wave)
+            if crate::structure::same_phis() && (mine == self.s.m.bool(false) || mine == self.s.m.bool(true)) {
+                return Ok(mine);
+            }
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
@@ -9670,9 +9738,8 @@ impl<'a> Lower<'a> {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
                         } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
+                            // (`VICTORY_EXCHANGE_JOIN=1`: both in one exchange)
+                            self.exchange_halves_two(c, has, mine)?
                         };
                         let c = self.cur;
                         let z = self.s.m.i32(0);

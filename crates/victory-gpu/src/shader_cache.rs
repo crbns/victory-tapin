@@ -83,6 +83,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LANE_SPLIT",
             "VICTORY_LEGACY_MUL_EXACT",
             "VICTORY_MINMAX_EXACT",
+            "VICTORY_MASK_PHI_SAME",
+            "VICTORY_EXCHANGE_JOIN",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

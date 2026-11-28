@@ -363,10 +363,20 @@ pub fn track(
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
-            out.waterfall.compares.extend(proof.compares);
-            out.waterfall.reads.extend(proof.reads);
-            out.waterfall.loads.extend(loads);
+        match t.waterfall(block, &accesses, &reads) {
+            Ok(proof) => {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+                out.waterfall.loads.extend(loads);
+            }
+            // `VICTORY_WATERFALL_WHY=1`: why an offset waterfall stays a loop (diagnostic)
+            Err(why) if std::env::var_os("VICTORY_WATERFALL_WHY").is_some() => {
+                eprintln!(
+                    "WATERFALL-WHY block {block} at {:#x}: {why}",
+                    t.inst((block, accesses[0])).machine.offset
+                );
+            }
+            Err(_) => {}
         }
     }
     out.lane_copied = t.lane_copied.take();
@@ -3846,6 +3856,46 @@ pub(crate) mod tests {
                 assert_eq!(r.waterfall.reads.len(), 8, "{wave64} {folded}");
             }
         }
+    }
+
+    /// The `v_cmpx` waterfall of wave64 with its retry folded into `s_andn2_wrexec`, behind
+    /// a per-lane test that narrows EXEC first (the title's decal programs,
+    /// `CS_ProjDecal*`): the lanes still to do are EXEC and the SGPR pair the retry
+    /// narrows, two joins at the loop's top. Taken as one mask
+    /// (`structure::same_phis`), the loop is proven a waterfall.
+    #[test]
+    fn a_waterfall_behind_a_per_lane_test_is_one_with_its_two_joins_taken_as_one() {
+        let mut words = cmpx_waterfall(true, true);
+        let todo = word_at(&words, 0xBE94_047E);
+        words.insert(todo, 0x7DA8_0090); // v_cmpx_gt_u32 exec, 16, v0
+        let with = |on: bool| {
+            crate::structure::SAME_PHIS_TEST.set(Some(on));
+            let r = waterfall(&words, true);
+            crate::structure::SAME_PHIS_TEST.set(None);
+            r
+        };
+        let r = with(true).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(r.waterfall.compares.len(), 4);
+        assert_eq!(r.waterfall.reads.len(), 8);
+        // (without, as it was: the two joins stay apart and the retry is not proven)
+        match with(false) {
+            Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, BAD_RETRY),
+            Ok(r) => assert_eq!(r.waterfall.compares.len(), 4, "proven without as well"),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    /// Two joins that differ on the back edge are not taken as one: a retry that drops
+    /// lanes still waiting is refused with [`structure::same_phis`] too.
+    #[test]
+    fn a_v_cmpx_waterfall_whose_retry_drops_lanes_is_none_with_same_phis() {
+        let mut words = cmpx_waterfall(false, false);
+        let retry = word_at(&words, 0x8A15_7E15);
+        words[retry] = 0x8A15_7E6A; // s_andn2_b32 s21, vcc_lo, exec_lo
+        crate::structure::SAME_PHIS_TEST.set(Some(true));
+        let what = refusal(&words, false);
+        crate::structure::SAME_PHIS_TEST.set(None);
+        assert_eq!(what, BAD_RETRY);
     }
 
     #[test]

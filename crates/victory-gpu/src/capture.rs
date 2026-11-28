@@ -6,7 +6,8 @@
 //! In any build, `VICTORY_SHOTS=<folder>` saves a picture of the presented
 //! frame every `VICTORY_SHOTS_EVERY_S` seconds (5 unless said), as
 //! `shot-<seconds>s-frame-<n>.png` at half size: what a run looked like,
-//! next to its stats (`VICTORY_STATS`). A saved frame is presented on a
+//! next to its stats (`VICTORY_STATS`), with the corner stats box painted
+//! in and its text in `shots.txt` ([`save`]). A saved frame is presented on a
 //! list of its own and read back at once, so it costs that frame a wait
 //! for the card. Unset, nothing here runs but one look at a cached answer
 //! per present.
@@ -232,34 +233,87 @@ fn capturing() -> bool {
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`: a
 /// timed picture of `VICTORY_SHOTS` as `shot-<seconds>s-frame-<n>`, else
 /// `frame-<n>`.
+///
+/// A timed picture also gets the stats box of the top left corner (the
+/// frame-rate line of `host/menu.rs`: FPS, SHADERS, VRAM, DSTORAGE,
+/// TEXTURES...), painted here on the CPU in the same dots and layout, at the
+/// screen's own size over the half-size picture so it reads: the read-back
+/// is taken before the box is copied onto the screen, and the box is not
+/// there at all with `VICTORY_FPS_LINE=0` or the F3 panel shown; it is
+/// painted anyway (`VICTORY_SHOTS_STATS=0`: not). Its text, whether painted
+/// or not, is added to `shots.txt` in the folder as
+/// `<file>\t<lines joined by " | ">`, to grep.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     if shot_due(n) {
         let secs = SHOT_SECONDS.load(std::sync::atomic::Ordering::Relaxed);
-        save_as(&format!("shot-{secs:05}s-frame-{n}"), width, height, pitch, bgra, rows);
+        let name = format!("shot-{secs:05}s-frame-{n}");
+        let text = crate::host::stats_text();
+        let burn = text.as_deref().filter(|_| shots_stats_on()).map(|t| (t, (height / 540).max(1)));
+        save_as_with(&name, width, height, pitch, bgra, rows, burn);
+        if let Some(folder) = folder() {
+            use std::io::Write;
+            let line = sidecar_line(&format!("{name}.png"), text.as_deref().unwrap_or(""));
+            let written = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(folder.join("shots.txt"))
+                .and_then(|mut f| f.write_all(line.as_bytes()));
+            if let Err(e) = written {
+                tracing::warn!(error = %e, "shots.txt not written");
+            }
+        }
     } else {
         save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
     }
 }
 
+/// `VICTORY_SHOTS_STATS=0`: the timed pictures without the stats box.
+fn shots_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOTS_STATS").is_none_or(|v| v != "0"))
+}
+
+/// A line of `shots.txt`: the picture's file name, a tab, the box's lines
+/// joined by " | ", a newline.
+fn sidecar_line(file: &str, text: &str) -> String {
+    format!("{file}\t{}\n", text.trim_matches('\n').replace('\n', " | "))
+}
+
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    save_as_with(name, width, height, pitch, bgra, rows, None);
+}
+
+/// [`save_as`], with the stats box `burn` (its text, the dots' size)
+/// painted over the half-size picture's top left corner.
+fn save_as_with(
+    name: &str,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+    burn: Option<(&str, u32)>,
+) {
     let Some(folder) = folder() else { return };
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    // RGB of every other pixel of every other row.
+    let mut rgb = Vec::with_capacity(w as usize * 3 * h as usize);
     for y in 0..h as usize {
-        raw.push(0);
         let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
             let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
             if bgra {
-                raw.extend([p[2], p[1], p[0]]);
+                rgb.extend([p[2], p[1], p[0]]);
             } else {
-                raw.extend_from_slice(p);
+                rgb.extend_from_slice(p);
             }
         }
     }
-    let png = encode(w, h, &raw);
+    if let Some((text, scale)) = burn {
+        crate::host::burn_stats(text, &mut rgb, w, h, scale);
+    }
+    let png = png(w, h, &rgb);
     let path = folder.join(format!("{name}.png"));
     match std::fs::write(&path, png) {
         Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
@@ -928,6 +982,16 @@ mod tests {
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
+    }
+
+    #[test]
+    fn shots_txt_line_is_name_tab_joined_lines() {
+        assert_eq!(
+            super::sidecar_line("shot-00005s-frame-120.png", "FPS: 30.0\nSHADERS: 4\nVRAM: 7145/7405 MB"),
+            "shot-00005s-frame-120.png\tFPS: 30.0 | SHADERS: 4 | VRAM: 7145/7405 MB\n"
+        );
+        // no rate yet: the name alone
+        assert_eq!(super::sidecar_line("shot-00005s-frame-1.png", ""), "shot-00005s-frame-1.png\t\n");
     }
 
     /// R16G16B16A16_UNORM is integers, not half floats; 89 is 10:10:10:2,

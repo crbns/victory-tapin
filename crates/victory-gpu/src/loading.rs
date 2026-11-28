@@ -33,9 +33,21 @@ const UPLOADS: usize = 3;
 /// waiting, texture slots due, uploads on the copy queue.
 static SEEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
+/// The card's memory at the last snapshot, in MB: in use, the budget, and
+/// the PC's memory shared with the card in use (the system's own accounts
+/// for this process, as the memory line logs them).
+static VRAM: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
 /// Called by the meter once its window of `secs` seconds is over
 /// (`Meter::frame` in host.rs, present thread).
 pub(crate) fn sample(secs: f64) {
+    // the card's memory, once a second like the rest (two plain queries)
+    if let Some([budget, used, _, shared]) = crate::host::host().and_then(|h| h.video_memory()) {
+        let mb = |v: u64| u32::try_from(v >> 20).unwrap_or(u32::MAX);
+        VRAM[0].store(mb(used), Relaxed);
+        VRAM[1].store(mb(budget), Relaxed);
+        VRAM[2].store(mb(shared), Relaxed);
+    }
     // the bytes are taken, not read, so the next window starts from zero
     let bytes = DSTORAGE_READ_BYTES.swap(0, Relaxed);
     // decimal megabytes, as the dstorage log lines count them
@@ -59,7 +71,22 @@ pub(crate) fn sample(secs: f64) {
 /// The extra lines for the frame-rate line, each starting with '\n', empty
 /// when nothing is loading.
 pub(crate) fn lines() -> String {
-    render([0, 1, 2, 3].map(|i| SEEN[i].load(Relaxed)))
+    let vram = vram_lines([0, 1, 2].map(|i| VRAM[i].load(Relaxed)));
+    vram + &render([0, 1, 2, 3].map(|i| SEEN[i].load(Relaxed)))
+}
+
+/// The card's memory lines over given MB (in use, budget, shared in use):
+/// "VRAM: used/budget MB", then "SHARED: n MB" when the system moved some of
+/// it into the PC's memory. Empty before the first snapshot.
+pub(crate) fn vram_lines([used, budget, shared]: [u32; 3]) -> String {
+    let mut out = String::new();
+    if budget != 0 {
+        out.push_str(&format!("\nVRAM: {used}/{budget} MB"));
+        if shared != 0 {
+            out.push_str(&format!("\nSHARED: {shared} MB"));
+        }
+    }
+    out
 }
 
 /// [`lines`] over given numbers, apart from it so tests need no globals.
@@ -106,6 +133,14 @@ mod tests {
             render([50, 2, 9, 1]),
             "\nDSTORAGE: 5.0 MB/S\nDSTORAGE QUEUE: 2\nTEXTURES: 9\nUPLOADS: 1"
         );
+    }
+
+    #[test]
+    fn card_memory_lines() {
+        assert_eq!(vram_lines([0, 0, 0]), "");
+        assert_eq!(vram_lines([7145, 7405, 0]), "\nVRAM: 7145/7405 MB");
+        assert_eq!(vram_lines([7145, 7405, 5069]), "\nVRAM: 7145/7405 MB\nSHARED: 5069 MB");
+        assert!(vram_lines([1, 2, 3]).is_ascii());
     }
 
     #[test]

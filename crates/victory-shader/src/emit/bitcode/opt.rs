@@ -702,6 +702,16 @@ impl Module {
                     _ => None,
                 }
             }
+            // `WaveActiveAnyTrue` / `AllTrue` of a constant is that constant (a wave runs it
+            // with a lane at least). With `VICTORY_MASK_PHI_SAME=1` only, whose proven
+            // waterfall loops end in such a test: the translations without it stay as they
+            // were.
+            Op::Call(_, ref args) if args.len() == 2 && crate::structure::same_phis() => {
+                let (_, code) = self.int_k(args[0])?;
+                let x = args[1];
+                (matches!(code, 113 | 114) && self.int_bits(ty) == Some(1) && self.int_k(x).is_some())
+                    .then_some(x)
+            }
             _ => None,
         }
     }
