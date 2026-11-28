@@ -297,13 +297,23 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 
 /// The programs of the first scene's producers, by the hashes of the title's
 /// own containers (`Shader::is` also matches them when made from pieces).
-const SCENE_INPUT: [&str; 6] = [
+const SCENE_INPUT: [&str; 12] = [
     "970c4fbb3b017c0e",
     "068c90badc86f1fd",
     "e4a7e088c7780ce8",
     "ebe4e53f031f5249",
     "2cc4c197ee29e291",
     "369cbe906ea72764",
+    // The title's auto-exposure (luminance downsample, then the exposure
+    // value): dropped while queued, the world draws black until made
+    // (2026-11-27, notes\black-intro-20261127.md). And four other computes
+    // the same notes found late in every run.
+    "47d8c225abfcb246",
+    "fdce2a0a9fb1521a",
+    "528278df1274cb33",
+    "477b52e73ddeb6f2",
+    "8b437ab61d8008fe",
+    "17af85f170e66f30",
 ];
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
