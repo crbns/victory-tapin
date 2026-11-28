@@ -293,6 +293,7 @@ pub extern "system" fn XDspSubmitCommand(
                     std::slice::from_raw_parts_mut(command.output, samples),
                 )
             };
+            let start = std::time::Instant::now();
             written = convolver.process(
                 input,
                 output,
@@ -300,6 +301,7 @@ pub extern "system" fn XDspSubmitCommand(
                 stream.deinterleaved,
                 stream.deinterleaved,
             );
+            super::audio::LOAD.dsp(start.elapsed());
             if written {
                 // shortcut: an IR in a layout not seen yet must not blast the
                 // mix (one NaN in it makes every sample infinite). NaN and

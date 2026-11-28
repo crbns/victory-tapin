@@ -288,6 +288,261 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     }
 }
 
+// What the audio hardware's emulation costs and misses, for the log.
+//
+// The XMA decoder runs on a thread of ours; the Opus decoder (`apu`) and the
+// DSP's convolution (`dsp`) run on the title's audio thread inside the call
+// that queues the work. Each window of about ten seconds ends in one info
+// line, written only when something in it can be heard: a decoding pass that
+// was slow or late, an output ring left empty for longer than it lasts while
+// its stream had input (the title found nothing to play), a coprocessor
+// message lost to a full queue, a slow Opus or DSP call, or a title audio
+// thread that spends a quarter of its time in our decoders.
+
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+/// A pass that took this long is slow (it was only logged at debug).
+const SLOW_PASS: Duration = Duration::from_millis(4);
+/// Passes start every 2 ms or on a title command; one this long after the
+/// previous is late (a four-block mono ring at 48 kHz lasts 10.7 ms).
+const LATE_PASS: Duration = Duration::from_millis(10);
+/// An Opus packet or DSP block this slow was preempted or is too much work.
+const SLOW_CALL: Duration = Duration::from_millis(2);
+const SUMMARY_EVERY_MS: u64 = 10_000;
+
+/// Counters since the last summary line; each is reset when it is written.
+pub(crate) struct Load {
+    passes: AtomicU32,
+    slow_passes: AtomicU32,
+    longest_pass_us: AtomicU64,
+    /// Voices enabled during the longest pass.
+    longest_pass_voices: AtomicU32,
+    most_voices: AtomicU32,
+    late_passes: AtomicU32,
+    longest_gap_us: AtomicU64,
+    dry_rings: AtomicU32,
+    longest_dry_us: AtomicU64,
+    /// The shortest output ring the title read from, `u64::MAX` for none.
+    shortest_ring_us: AtomicU64,
+    dropped_messages: AtomicU32,
+    opus_packets: AtomicU32,
+    opus_us: AtomicU64,
+    opus_longest_us: AtomicU64,
+    opus_slow: AtomicU32,
+    dsp_blocks: AtomicU32,
+    dsp_us: AtomicU64,
+    dsp_longest_us: AtomicU64,
+    dsp_slow: AtomicU32,
+    /// The host priority of the thread that last decoded Opus packets.
+    title_thread_priority: AtomicI32,
+}
+
+pub(crate) static LOAD: Load = Load {
+    passes: AtomicU32::new(0),
+    slow_passes: AtomicU32::new(0),
+    longest_pass_us: AtomicU64::new(0),
+    longest_pass_voices: AtomicU32::new(0),
+    most_voices: AtomicU32::new(0),
+    late_passes: AtomicU32::new(0),
+    longest_gap_us: AtomicU64::new(0),
+    dry_rings: AtomicU32::new(0),
+    longest_dry_us: AtomicU64::new(0),
+    shortest_ring_us: AtomicU64::new(u64::MAX),
+    dropped_messages: AtomicU32::new(0),
+    opus_packets: AtomicU32::new(0),
+    opus_us: AtomicU64::new(0),
+    opus_longest_us: AtomicU64::new(0),
+    opus_slow: AtomicU32::new(0),
+    dsp_blocks: AtomicU32::new(0),
+    dsp_us: AtomicU64::new(0),
+    dsp_longest_us: AtomicU64::new(0),
+    dsp_slow: AtomicU32::new(0),
+    title_thread_priority: AtomicI32::new(i32::MIN),
+};
+
+/// One window's counters, as written.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Window {
+    ms: u64,
+    passes: u32,
+    slow_passes: u32,
+    longest_pass_us: u64,
+    longest_pass_voices: u32,
+    most_voices: u32,
+    late_passes: u32,
+    longest_gap_us: u64,
+    dry_rings: u32,
+    longest_dry_us: u64,
+    shortest_ring_us: u64,
+    dropped_messages: u32,
+    opus_packets: u32,
+    opus_us: u64,
+    opus_longest_us: u64,
+    opus_slow: u32,
+    dsp_blocks: u32,
+    dsp_us: u64,
+    dsp_longest_us: u64,
+    dsp_slow: u32,
+}
+
+impl Window {
+    /// Whether the window holds anything that can be heard.
+    fn noteworthy(&self) -> bool {
+        let title_thread_us = self.opus_us + self.dsp_us;
+        self.slow_passes > 0
+            || self.late_passes > 0
+            || self.dry_rings > 0
+            || self.dropped_messages > 0
+            || self.opus_slow > 0
+            || self.dsp_slow > 0
+            || (self.ms > 0 && title_thread_us * 4 >= self.ms * 1000)
+    }
+}
+
+fn micros(d: Duration) -> u64 {
+    d.as_micros().min(u64::MAX as u128) as u64
+}
+
+impl Load {
+    /// Takes the counters, resetting them.
+    fn take(&self, ms: u64) -> Window {
+        Window {
+            ms,
+            passes: self.passes.swap(0, Relaxed),
+            slow_passes: self.slow_passes.swap(0, Relaxed),
+            longest_pass_us: self.longest_pass_us.swap(0, Relaxed),
+            longest_pass_voices: self.longest_pass_voices.swap(0, Relaxed),
+            most_voices: self.most_voices.swap(0, Relaxed),
+            late_passes: self.late_passes.swap(0, Relaxed),
+            longest_gap_us: self.longest_gap_us.swap(0, Relaxed),
+            dry_rings: self.dry_rings.swap(0, Relaxed),
+            longest_dry_us: self.longest_dry_us.swap(0, Relaxed),
+            shortest_ring_us: self.shortest_ring_us.swap(u64::MAX, Relaxed),
+            dropped_messages: self.dropped_messages.swap(0, Relaxed),
+            opus_packets: self.opus_packets.swap(0, Relaxed),
+            opus_us: self.opus_us.swap(0, Relaxed),
+            opus_longest_us: self.opus_longest_us.swap(0, Relaxed),
+            opus_slow: self.opus_slow.swap(0, Relaxed),
+            dsp_blocks: self.dsp_blocks.swap(0, Relaxed),
+            dsp_us: self.dsp_us.swap(0, Relaxed),
+            dsp_longest_us: self.dsp_longest_us.swap(0, Relaxed),
+            dsp_slow: self.dsp_slow.swap(0, Relaxed),
+        }
+    }
+
+    fn pass(&self, took: Duration, voices: u32) {
+        let us = micros(took);
+        self.passes.fetch_add(1, Relaxed);
+        self.most_voices.fetch_max(voices, Relaxed);
+        if took >= SLOW_PASS {
+            self.slow_passes.fetch_add(1, Relaxed);
+        }
+        // One decoding thread writes these two.
+        if us > self.longest_pass_us.fetch_max(us, Relaxed) {
+            self.longest_pass_voices.store(voices, Relaxed);
+        }
+    }
+
+    fn gap(&self, gap: Duration) {
+        self.longest_gap_us.fetch_max(micros(gap), Relaxed);
+        if gap >= LATE_PASS {
+            self.late_passes.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// An Opus packet decoded on the title's thread.
+    pub(crate) fn opus(&self, took: Duration) {
+        if self.opus_packets.fetch_add(1, Relaxed) == 0 {
+            self.title_thread_priority.store(current_thread_priority(), Relaxed);
+        }
+        let us = micros(took);
+        self.opus_us.fetch_add(us, Relaxed);
+        self.opus_longest_us.fetch_max(us, Relaxed);
+        if took >= SLOW_CALL {
+            self.opus_slow.fetch_add(1, Relaxed);
+        }
+        summarize();
+    }
+
+    /// A DSP block convolved on the title's thread.
+    pub(crate) fn dsp(&self, took: Duration) {
+        self.dsp_blocks.fetch_add(1, Relaxed);
+        let us = micros(took);
+        self.dsp_us.fetch_add(us, Relaxed);
+        self.dsp_longest_us.fetch_max(us, Relaxed);
+        if took >= SLOW_CALL {
+            self.dsp_slow.fetch_add(1, Relaxed);
+        }
+        summarize();
+    }
+}
+
+#[cfg(windows)]
+fn current_thread_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    // SAFETY: the pseudo handle of the calling thread.
+    unsafe { GetThreadPriority(GetCurrentThread()) }
+}
+
+#[cfg(not(windows))]
+fn current_thread_priority() -> i32 {
+    0
+}
+
+/// Writes the window's line once it is over, if it holds anything that can
+/// be heard. Cheap when it is not over: one clock read.
+fn summarize() {
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    /// End of the current window, in ms from `SINCE`; 0 before the first.
+    static WINDOW_END: AtomicU64 = AtomicU64::new(0);
+    let now = SINCE.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let end = WINDOW_END.load(Relaxed);
+    if now < end
+        || WINDOW_END
+            .compare_exchange(end, now + SUMMARY_EVERY_MS, Relaxed, Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    if end == 0 {
+        // The first window starts with the first audio work.
+        LOAD.take(0);
+        return;
+    }
+    let w = LOAD.take(now - end + SUMMARY_EVERY_MS);
+    if !w.noteworthy() {
+        return;
+    }
+    let ms_of = |us: u64| us as f64 / 1000.0;
+    let share = |us: u64| (us as f64 / (w.ms.max(1) * 10) as f64 * 10.0).round() / 10.0;
+    tracing::info!(
+        seconds = (w.ms as f64 / 100.0).round() / 10.0,
+        xma_passes = w.passes,
+        xma_slow_passes = w.slow_passes,
+        xma_longest_pass_ms = ms_of(w.longest_pass_us),
+        xma_voices_in_longest = w.longest_pass_voices,
+        xma_most_voices = w.most_voices,
+        xma_late_passes = w.late_passes,
+        xma_longest_gap_ms = ms_of(w.longest_gap_us),
+        xma_rings_ran_dry = w.dry_rings,
+        xma_longest_dry_ms = ms_of(w.longest_dry_us),
+        xma_shortest_ring_ms = (w.shortest_ring_us != u64::MAX).then(|| ms_of(w.shortest_ring_us)),
+        coprocessor_messages_dropped = w.dropped_messages,
+        opus_packets = w.opus_packets,
+        opus_ms = ms_of(w.opus_us),
+        opus_longest_ms = ms_of(w.opus_longest_us),
+        opus_slow = w.opus_slow,
+        dsp_blocks = w.dsp_blocks,
+        dsp_ms = ms_of(w.dsp_us),
+        dsp_longest_ms = ms_of(w.dsp_longest_us),
+        dsp_slow = w.dsp_slow,
+        title_thread_busy_pct = share(w.opus_us + w.dsp_us),
+        title_audio_thread_priority = LOAD.title_thread_priority.load(Relaxed),
+        "audio load (slow or late XMA passes, dry rings, drops, or a busy title audio thread)"
+    );
+}
+
 // The XMA decoder.
 //
 // An XMA context (16 words in the shared context array) names up to two
@@ -320,6 +575,19 @@ const ADVANCE_XMA_READ: u32 = 18;
 
 const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
+/// Sample rates by word 1's field.
+const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+
+/// How long one output block plays, in microseconds.
+fn block_us(channels: usize, rate: u32) -> u64 {
+    (SAMPLES_PER_BLOCK / channels.max(1)) as u64 * 1_000_000 / u64::from(rate.max(1))
+}
+
+/// Blocks decoded and not yet taken; `None` when the ring is full (not
+/// writable) or has no size, so the decoder has nothing to do for it.
+fn ring_filled(size: u32, write: u32, read: u32, writable: bool) -> Option<u32> {
+    (size != 0 && writable).then(|| (write % size + size - read % size) % size)
+}
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
@@ -329,6 +597,9 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// When the title last took the ring empty while the stream had input:
+    /// until the next block is written, it has nothing to play.
+    empty_since: Option<Instant>,
     trace: Trace,
 }
 
@@ -401,6 +672,23 @@ impl Context {
     fn channels(self) -> usize {
         1 + self.field(1, 29, 1) as usize
     }
+
+    fn block_us(self) -> u64 {
+        block_us(self.channels(), RATES[self.field(1, 27, 2) as usize])
+    }
+
+    /// How long what is decoded and not yet taken plays, in microseconds;
+    /// `None` for a full ring.
+    fn filled_us(self) -> Option<u64> {
+        let size = self.field(0, 22, 5);
+        let filled = ring_filled(
+            size,
+            self.field(0, 27, 5),
+            self.field(9, 0, 5),
+            self.field(1, 31, 1) == 1,
+        )?;
+        Some(u64::from(filled) * self.block_us())
+    }
 }
 
 impl Xma {
@@ -427,6 +715,7 @@ impl Xma {
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            empty_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -487,25 +776,50 @@ impl Xma {
             t.taken += blocks as usize;
             t.takes += 1;
             t.partial_takes += u32::from(blocks < size);
+            // Taken empty while the stream goes on: the title has nothing
+            // more to play until the decoder writes the next block.
+            let write = context.field(0, 27, 5);
+            if blocks > 0 && !voice.ended && ring_filled(size, write, read, true) == Some(0) {
+                voice.empty_since.get_or_insert_with(Instant::now);
+            }
+            LOAD.shortest_ring_us
+                .fetch_min(u64::from(size) * context.block_us(), Relaxed);
         }
         drop(slot);
         wake_decoder();
     }
 
-    /// Fills every enabled context's output as far as it has room.
+    /// Fills every enabled context's output as far as it has room, the
+    /// rings with the least left to play first: in a pass that comes late
+    /// (the thread was kept from running) or runs long (many voices), the
+    /// voice closest to running dry does not wait behind the others.
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
+        let mut order = Vec::new();
         for index in 0..self.voices.len() as u32 {
+            let Some(context) = self.context(index) else {
+                continue;
+            };
+            if lock(&self.voices[index as usize]).is_none() {
+                continue;
+            }
+            active += 1;
+            if let Some(left) = context.filled_us() {
+                order.push((left, index));
+            }
+        }
+        order.sort_unstable();
+        for (_, index) in order {
             if let (Some(context), Some(voice)) =
                 (self.context(index), &mut *lock(&self.voices[index as usize]))
             {
                 pump(context, voice);
-                active += 1;
             }
         }
         let took = start.elapsed();
-        if took.as_millis() >= 4 {
+        LOAD.pass(took, active);
+        if took >= SLOW_PASS {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
@@ -542,6 +856,18 @@ fn pump(context: Context, voice: &mut Voice) {
             pair.copy_from_slice(&sample.to_le_bytes());
         }
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
+        if let Some(since) = voice.empty_since.take()
+            && !voice.ended
+        {
+            let dry = micros(since.elapsed());
+            LOAD.longest_dry_us.fetch_max(dry, Relaxed);
+            // Longer than the ring lasts: the title read it at least once
+            // in that time (it cannot read less often and keep up) and
+            // found nothing.
+            if dry > u64::from(size) * context.block_us() {
+                LOAD.dry_rings.fetch_add(1, Relaxed);
+            }
+        }
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
         // The read block is the title's: taken modulo the ring like the
@@ -609,7 +935,6 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
@@ -682,6 +1007,40 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// The decoding thread's host priority, from `VICTORY_XMA_PRIORITY`: `0`
+/// normal (as before), `1` highest, `2` (the default) time-critical. The
+/// console decodes in hardware, which nothing else on the CPU can delay; at
+/// normal priority the thread waits behind our GPU helpers, the title's
+/// job workers and the driver's compile threads whenever every processor is
+/// busy (pipelines being made), and the title's rings run dry. Its work is
+/// bounded (it fills rings only as far as the title has read them, then
+/// parks), so the highest priority costs the rest of the process little.
+fn decoder_priority(setting: Option<&str>) -> Option<i32> {
+    const HIGHEST: i32 = 2;
+    const TIME_CRITICAL: i32 = 15;
+    match setting.map(str::trim) {
+        Some("0") => None,
+        Some("1") => Some(HIGHEST),
+        _ => Some(TIME_CRITICAL),
+    }
+}
+
+#[cfg(windows)]
+fn raise_decoder_thread() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    let setting = std::env::var("VICTORY_XMA_PRIORITY").ok();
+    let Some(priority) = decoder_priority(setting.as_deref()) else {
+        tracing::info!("XMA decoder thread at normal priority (VICTORY_XMA_PRIORITY=0)");
+        return;
+    };
+    // SAFETY: the pseudo handle of the calling thread.
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+    tracing::info!(priority, ok, "XMA decoder thread priority raised (VICTORY_XMA_PRIORITY=0: normal)");
+}
+
+#[cfg(not(windows))]
+fn raise_decoder_thread() {}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -691,10 +1050,16 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    raise_decoder_thread();
+                    let mut last = Instant::now();
                     loop {
+                        let start = Instant::now();
+                        LOAD.gap(start - last);
+                        last = start;
                         xma().pump();
+                        summarize();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        std::thread::park_timeout(Duration::from_millis(2));
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
@@ -775,6 +1140,7 @@ impl State {
         }
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
+            LOAD.dropped_messages.fetch_add(1, Relaxed);
             tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
             return;
         }
@@ -1310,6 +1676,7 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            empty_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1339,6 +1706,123 @@ mod tests {
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
         ApuFree(input);
+    }
+
+    #[test]
+    fn ring_fill_and_block_length() {
+        // Empty (writable, write on read), part full, wrapped, full, sizeless.
+        assert_eq!(ring_filled(4, 2, 2, true), Some(0));
+        assert_eq!(ring_filled(4, 3, 1, true), Some(2));
+        assert_eq!(ring_filled(4, 1, 3, true), Some(2));
+        assert_eq!(ring_filled(4, 6, 1, true), Some(1), "blocks past the end wrap");
+        assert_eq!(ring_filled(4, 2, 2, false), None);
+        assert_eq!(ring_filled(0, 0, 0, true), None);
+        // 128 samples: 2.67 ms mono at 48 kHz, 5.33 ms stereo at 24 kHz.
+        assert_eq!(block_us(1, 48_000), 2_666);
+        assert_eq!(block_us(2, 24_000), 2_666);
+        assert_eq!(block_us(2, 48_000), 1_333);
+
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Eight blocks, write 5, read 2, writable, 48 kHz mono.
+        context.set(0, 8 << 22 | 5 << 27);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(9, 2);
+        assert_eq!(context.filled_us(), Some(3 * 2_666));
+        context.set_field(1, 31, 1, 0);
+        assert_eq!(context.filled_us(), None, "full");
+    }
+
+    #[test]
+    fn decoder_priority_switch() {
+        assert_eq!(decoder_priority(None), Some(15), "time-critical by default");
+        assert_eq!(decoder_priority(Some("2")), Some(15));
+        assert_eq!(decoder_priority(Some("1")), Some(2));
+        assert_eq!(decoder_priority(Some(" 0 ")), None);
+    }
+
+    #[test]
+    fn audio_windows_are_written_only_when_something_can_be_heard() {
+        let quiet = Window {
+            ms: 10_000,
+            passes: 5_000,
+            longest_pass_us: 900,
+            opus_packets: 4_000,
+            opus_us: 2_000_000,
+            ..Window::default()
+        };
+        assert!(!quiet.noteworthy());
+        for loud in [
+            Window { slow_passes: 1, ..quiet },
+            Window { late_passes: 1, ..quiet },
+            Window { dry_rings: 1, ..quiet },
+            Window { dropped_messages: 1, ..quiet },
+            Window { opus_slow: 1, ..quiet },
+            Window { dsp_slow: 1, ..quiet },
+            // A quarter of the title's audio thread in our decoders.
+            Window { dsp_us: 500_000, ..quiet },
+        ] {
+            assert!(loud.noteworthy(), "{loud:?}");
+        }
+        assert!(!Window::default().noteworthy());
+    }
+
+    /// A ring the title took empty and that was refilled only after longer
+    /// than it lasts counts as run dry; one refilled at once does not.
+    #[test]
+    fn rings_left_empty_longer_than_they_last_are_counted() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 0x400, 0x100, 2), S_OK);
+
+        // Four blocks (10.7 ms at 48 kHz mono), looping forever.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 2 | 255 << 12 | 1 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(2, 32);
+        context.set(3, 32);
+        context.set(4, (xma::PACKET_BYTES * 8 + 32 + 2 * 31) as u32);
+        context.set(5, input_apu);
+        context.set(7, output_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            empty_since: Some(Instant::now() - Duration::from_millis(50)),
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        let dry = || LOAD.dry_rings.load(Relaxed);
+        let before = dry();
+        pump(context, &mut voice);
+        assert_eq!(context.field(1, 31, 1), 0, "refilled to full");
+        assert!(voice.empty_since.is_none());
+        assert_eq!(dry(), before + 1, "50 ms empty on a 10.7 ms ring");
+        assert!(LOAD.longest_dry_us.load(Relaxed) >= 50_000);
+
+        // Taken empty again and refilled at once.
+        context.set_field(1, 31, 1, 1);
+        voice.empty_since = Some(Instant::now());
+        pump(context, &mut voice);
+        assert_eq!(dry(), before + 1);
+        ApuFree(input);
+        ApuFree(output);
     }
 
     #[test]

@@ -986,6 +986,9 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        // Before any root signature: the static samplers whose places the
+        // pipeline library's pipelines keep (`VICTORY_LIBRARY_SAMPLER_ORDER`).
+        crate::pipeline::sampler_prelude(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.

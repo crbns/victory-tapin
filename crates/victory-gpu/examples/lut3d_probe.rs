@@ -20,6 +20,15 @@
 //!   root signatures with static samplers (the card's table holds 2,032 distinct
 //!   ones: the 2,032nd removes the device with DXGI_ERROR_DRIVER_INTERNAL_ERROR).
 //! - `BG_COMMIT=1`: the driver's background recompiles finished first.
+//! - `PRELUDE=1` (`PRELUDE_EXTRA`, `PRELUDE_REG`, `PRELUDE_ROTATE`, `PRELUDE_DROP`): the
+//!   composite's samplers made first in a fixed order, as `VICTORY_LIBRARY_SAMPLER_ORDER`.
+//!
+//! Found with `PRELUDE` (2026-11-27, RTX 3070; dxc of SM 6.6 or later in `DXC`): stored
+//! with `PRELUDE=1`, loaded with `PRELUDE=1 SHIFT=10` filters, also with 20 more samplers
+//! after the three (`PRELUDE_EXTRA=20`) and with the prelude at another register, space
+//! and visibility (`PRELUDE_REG=1`, either side). Loaded with them in another order
+//! (`PRELUDE_ROTATE=1`), let go once made (`PRELUDE_DROP=1`), or not made first, every
+//! sample is a table entry. The summary line counts filtered samples.
 //!
 //! Found with it (2026-11-26, 4070 SUPER): every case filters, except a pipeline
 //! loaded from a library in a process that made other static samplers first
@@ -148,6 +157,79 @@ fn main() -> windows::core::Result<()> {
             }
         }
         let device = device.expect("an NVIDIA adapter");
+        // PRELUDE=1: before anything else, the composite's three samplers (point, linear,
+        // trilinear) each in a root signature of its own, kept, in that order (the fixed
+        // order `pipeline::library` makes with `VICTORY_LIBRARY_SAMPLER_ORDER=1`).
+        // PRELUDE_EXTRA=<k>: k other samplers after them (a list later runs grew).
+        // PRELUDE_REG=1: the prelude's samplers at register 7, space 3, visible to the
+        // pixel stage only (the probe's are s0-s2, space 0, every stage).
+        // PRELUDE_ROTATE=1: the three as trilinear, point, linear (the linear one's place
+        // taken by the point one). PRELUDE_DROP=1: each let go once made.
+        let mut _prelude: Vec<ID3D12RootSignature> = Vec::new();
+        if std::env::var_os("PRELUDE").is_some() {
+            let other_reg = std::env::var_os("PRELUDE_REG").is_some();
+            let mk = |filter: D3D12_FILTER, bias: f32| D3D12_STATIC_SAMPLER_DESC {
+                Filter: filter,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: bias,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+                MaxLOD: 12.0,
+                ShaderRegister: if other_reg { 7 } else { 0 },
+                RegisterSpace: if other_reg { 3 } else { 0 },
+                ShaderVisibility: if other_reg {
+                    D3D12_SHADER_VISIBILITY_PIXEL
+                } else {
+                    D3D12_SHADER_VISIBILITY_ALL
+                },
+                ..Default::default()
+            };
+            let mut list = vec![
+                mk(D3D12_FILTER_MIN_MAG_MIP_POINT, 0.0),
+                mk(D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, 0.0),
+                mk(D3D12_FILTER_MIN_MAG_MIP_LINEAR, 0.0),
+            ];
+            if std::env::var_os("PRELUDE_ROTATE").is_some() {
+                list.rotate_right(1);
+            }
+            let extra = std::env::var("PRELUDE_EXTRA")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            for i in 0..extra {
+                list.push(mk(D3D12_FILTER_MIN_MAG_MIP_POINT, 1.0 + i as f32 / 64.0));
+            }
+            for sampler in &list {
+                let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                    Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                    Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                        Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                            NumStaticSamplers: 1,
+                            pStaticSamplers: sampler,
+                            ..Default::default()
+                        },
+                    },
+                };
+                let mut blob: Option<ID3DBlob> = None;
+                D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+                let blob = blob.unwrap();
+                let bytes = std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                );
+                let made: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+                if std::env::var_os("PRELUDE_DROP").is_none() {
+                    _prelude.push(made);
+                }
+            }
+            println!(
+                "prelude: {} samplers made first (other register/space/visibility: {other_reg})",
+                list.len()
+            );
+        }
         let fill = compile(s!("fill"));
         let probe = compile(s!("probe"));
         // SHIFT=<n>: n root signatures with static point samplers of their own made (and
@@ -692,6 +774,19 @@ fn main() -> windows::core::Result<()> {
         let mut data = std::ptr::null_mut();
         back.Map(0, None, Some(&mut data))?;
         let v = std::slice::from_raw_parts(data.cast::<[f32; 4]>(), 64);
+        let (mut filtered, mut entries) = (0, 0);
+        for (i, t) in v.iter().enumerate() {
+            let u = (i as f32 + 0.5) / 64.0 * (3.0 / 33.0) + 10.0 / 33.0;
+            let linear = (u * 33.0 - 0.5) / 32.0;
+            let nearest = (u * 33.0).floor() / 32.0;
+            if (t[0] - linear).abs() < 2e-3 && (t[0] - nearest).abs() > 2e-3 {
+                filtered += 1;
+            }
+            if (t[0] - nearest).abs() < 1e-3 {
+                entries += 1;
+            }
+        }
+        println!("summary: {filtered} of 64 filtered, {entries} of 64 a table entry");
         for (i, t) in v.iter().enumerate() {
             let u = (i as f32 + 0.5) / 64.0 * (3.0 / 33.0) + 10.0 / 33.0;
             let linear = (u * 33.0 - 0.5) / 32.0;

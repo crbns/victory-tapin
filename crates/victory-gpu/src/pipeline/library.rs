@@ -284,9 +284,22 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// Whether the pipeline this thread makes has static samplers
-    /// ([`with_static_samplers`]).
-    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the pipeline this thread makes has static samplers, and if
+    /// so whether the library may keep it ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<Samplers> = const { std::cell::Cell::new(Samplers::None) };
+}
+
+/// What the static samplers of the pipeline a thread makes allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Samplers {
+    /// None (or kept regardless, `VICTORY_LIBRARY_STATIC_SAMPLERS=1`): the
+    /// library as for any pipeline.
+    None,
+    /// Some: made, not loaded from or stored in the library.
+    Bypass,
+    /// All of them made first, in the fixed order ([`sampler_order`]): the
+    /// library, under a name of that order's.
+    Ordered,
 }
 
 /// The pipelines this thread makes while the guard lives have static
@@ -312,16 +325,25 @@ thread_local! {
 /// may read through another one's: other filters, address modes, levels
 /// and comparisons.
 /// shortcut: they are compiled every run (the driver's own cache on disk
-/// makes that quick); a fixed order of static samplers made before any
-/// pipeline would let the library keep them again.
-pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+/// makes that quick, while the translations stay the same); with
+/// `VICTORY_LIBRARY_SAMPLER_ORDER=1` a fixed order of static samplers is
+/// made before any pipeline ([`sampler_order`]), and a pipeline all of whose
+/// samplers are in it uses the library again.
+pub(crate) fn with_static_samplers(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> StaticSamplers {
+    let now = if samplers.is_empty() || static_samplers_kept() {
+        Samplers::None
+    } else if placed(samplers) {
+        Samplers::Ordered
+    } else {
+        Samplers::Bypass
+    };
+    StaticSamplers(STATIC_SAMPLERS.replace(now))
 }
 
 /// While it lives, the pipelines this thread makes skip the library if they
 /// have static samplers ([`with_static_samplers`]); the setting before it
 /// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+pub(crate) struct StaticSamplers(Samplers);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
@@ -336,6 +358,291 @@ fn static_samplers_kept() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
     })
+}
+
+/// `VICTORY_LIBRARY_SAMPLER_ORDER=1` (off by default): every static sampler
+/// a run's pipelines had is listed in the cache folder ([`ORDER_FILE`], in
+/// the order first seen, only ever added to), and the next run makes them
+/// all, in that order, right after the host device and before anything else
+/// ([`sampler_prelude`]). A pipeline whose static samplers are all among
+/// those is loaded from and stored in the library (under a name of the
+/// list's, [`ordered_name`]); one with a sampler not made first is made,
+/// as without the switch, and its new samplers go on the list for the next
+/// run.
+///
+/// Why it holds (`examples/lut3d_probe.rs`, `PRELUDE`, RTX 3070, driver of
+/// 2026-11-27): the driver keeps one entry per distinct sampler state in
+/// its table, in the order first made, whatever the register, space and
+/// visibility (a root signature with the same state shares the entry); it
+/// lets an entry go when the last root signature holding it is released
+/// (`PRELUDE_DROP`: the next sampler took its place). The composite's
+/// pipeline, stored in a process that made its three samplers first, then
+/// loaded in one that made them first in the same order, then ten other
+/// samplers, then its own root signature, filtered (56 of 64 samples
+/// between table entries); the same order with ten more after it, or at
+/// another register, space and visibility, too. Made first in another order
+/// (`PRELUDE_ROTATE`), or not first (`SHIFT=10` alone), every sample was a
+/// table entry. So the samplers made first are kept for the whole run, and
+/// told apart by their state alone ([`OrderKey`]).
+fn sampler_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAMPLER_ORDER").is_some_and(|v| v == "1"))
+}
+
+/// The list of static samplers made first ([`sampler_order`]), beside the
+/// library.
+const ORDER_FILE: &str = "static-sampler-order.txt";
+/// Its first line, then the list's own name (see [`SamplerOrder::id`]).
+const ORDER_HEADER: &str = "victory static sampler order 1";
+/// Samplers listed at most: the driver's table holds 2,032 distinct ones
+/// (the 2,032nd removes the device, `examples/lut3d_probe.rs`), and the
+/// title's own and ours must fit beside those made first.
+const ORDER_MAX: usize = 1024;
+
+/// A static sampler's state, as the driver tells two apart: filter, the
+/// three address modes, bias, anisotropy, comparison, border colour, both
+/// LOD bounds (floats by their bits); not the register, space or
+/// visibility.
+type OrderKey = [u32; 10];
+
+fn order_key(d: &D3D12_STATIC_SAMPLER_DESC) -> OrderKey {
+    [
+        d.Filter.0 as u32,
+        d.AddressU.0 as u32,
+        d.AddressV.0 as u32,
+        d.AddressW.0 as u32,
+        d.MipLODBias.to_bits(),
+        d.MaxAnisotropy,
+        d.ComparisonFunc.0 as u32,
+        d.BorderColor.0 as u32,
+        d.MinLOD.to_bits(),
+        d.MaxLOD.to_bits(),
+    ]
+}
+
+/// The static sampler of `key`, at register 0 of space 0, for every stage.
+fn order_desc(key: &OrderKey) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(key[0] as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(key[1] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(key[2] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(key[3] as i32),
+        MipLODBias: f32::from_bits(key[4]),
+        MaxAnisotropy: key[5],
+        ComparisonFunc: D3D12_COMPARISON_FUNC(key[6] as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(key[7] as i32),
+        MinLOD: f32::from_bits(key[8]),
+        MaxLOD: f32::from_bits(key[9]),
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// The list of static samplers in its fixed order, and how many of them
+/// this run made first.
+#[derive(Debug, PartialEq, Eq)]
+struct SamplerOrder {
+    /// The list's name, made with it and kept while it is only added to: in
+    /// the names of the pipelines stored under it, so that a list made anew
+    /// (its file lost or damaged) never loads a pipeline stored under
+    /// another one's places.
+    id: String,
+    keys: Vec<OrderKey>,
+    /// The first `made` of `keys` were made first in this run.
+    made: usize,
+    /// Keys added since the file was last written.
+    changed: bool,
+}
+
+impl SamplerOrder {
+    /// An empty list with a new name.
+    fn fresh() -> SamplerOrder {
+        let mut h = blake3::Hasher::new();
+        h.update(&std::process::id().to_le_bytes());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        h.update(&now.as_nanos().to_le_bytes());
+        SamplerOrder { id: h.finalize().to_hex()[..16].to_owned(), keys: Vec::new(), made: 0, changed: true }
+    }
+
+    /// The list in `text` (a file [`SamplerOrder::text`] wrote), or a new
+    /// one if it is not one (no file, another header, a damaged line). None
+    /// of it counts as made yet.
+    fn parse(text: &str) -> SamplerOrder {
+        let mut lines = text.lines();
+        let id = lines
+            .next()
+            .and_then(|l| l.strip_prefix(ORDER_HEADER))
+            .and_then(|rest| rest.strip_prefix(' '))
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(id) = id else { return SamplerOrder::fresh() };
+        let mut keys = Vec::new();
+        for line in lines.filter(|l| !l.is_empty()) {
+            let words: Result<Vec<u32>, _> = line.split(' ').map(|w| u32::from_str_radix(w, 16)).collect();
+            let Some(key) = words.ok().and_then(|w| OrderKey::try_from(w).ok()) else {
+                return SamplerOrder::fresh();
+            };
+            keys.push(key);
+        }
+        keys.truncate(ORDER_MAX);
+        SamplerOrder { id: id.to_owned(), keys, made: 0, changed: false }
+    }
+
+    /// The file's text: the header with the name, then a line of ten hex
+    /// words per sampler.
+    fn text(&self) -> String {
+        let mut text = format!("{ORDER_HEADER} {}\n", self.id);
+        for key in &self.keys {
+            let words: Vec<String> = key.iter().map(|w| format!("{w:08x}")).collect();
+            text.push_str(&words.join(" "));
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Whether every sampler of `keys` was made first; those not listed
+    /// yet go at the end of the list (while there is room), for the next
+    /// run. Earlier places never move.
+    fn place(&mut self, keys: impl IntoIterator<Item = OrderKey>) -> bool {
+        let mut all = true;
+        for key in keys {
+            match self.keys.iter().position(|k| *k == key) {
+                Some(at) if at < self.made => {}
+                Some(_) => all = false,
+                None => {
+                    all = false;
+                    if self.keys.len() < ORDER_MAX {
+                        self.keys.push(key);
+                        self.changed = true;
+                    }
+                }
+            }
+        }
+        all
+    }
+}
+
+/// The list, once [`sampler_prelude`] made its samplers (none without the
+/// switch or a cache folder).
+static ORDER: Mutex<Option<SamplerOrder>> = Mutex::new(None);
+
+/// Static-sampler pipelines with [`sampler_order`]: loaded from the
+/// library, made after a miss (and stored), made without the library (a
+/// sampler not made first).
+static ORDER_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the "saved" line: samplers made first, samplers listed, and
+/// [`ORDER_CALLS`]; all zero without the switch.
+fn order_stats() -> [u64; 5] {
+    let (made, listed) = ORDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or((0, 0), |o| (o.made as u64, o.keys.len() as u64));
+    [
+        made,
+        listed,
+        ORDER_CALLS[0].load(Ordering::Relaxed),
+        ORDER_CALLS[1].load(Ordering::Relaxed),
+        ORDER_CALLS[2].load(Ordering::Relaxed),
+    ]
+}
+
+/// Whether every one of `samplers` was made first this run
+/// ([`sampler_order`]); notes the others for the next run.
+fn placed(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> bool {
+    if !sampler_order() {
+        return false;
+    }
+    let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    order.as_mut().is_some_and(|o| o.place(samplers.iter().map(order_key)))
+}
+
+/// The library's name for the pipeline named `name` whose samplers were
+/// made first: the list's name mixed in, so that pipelines stored without
+/// the fixed order (`VICTORY_LIBRARY_STATIC_SAMPLERS=1`) or under another
+/// list are not loaded with this one's places.
+fn ordered_name(name: &str) -> String {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    format!("{name} samplers {}", order.as_ref().map_or("", |o| o.id.as_str()))
+}
+
+/// With [`sampler_order`]: makes the listed static samplers, in their
+/// order, each in a root signature of its own kept for the whole run (a
+/// released one lets the driver's entry go). Called by the host right after
+/// it makes the device, before any other root signature; without a cache
+/// folder by then nothing is made and every static-sampler pipeline skips
+/// the library, as without the switch.
+pub(crate) fn sampler_prelude(device: &ID3D12Device) {
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    if !sampler_order() || static_samplers_kept() {
+        return;
+    }
+    let Some(dir) = DIR.get() else {
+        tracing::warn!("no pipeline cache folder before the host device: no static samplers made first");
+        return;
+    };
+    let mut order = SamplerOrder::parse(&std::fs::read_to_string(dir.join(ORDER_FILE)).unwrap_or_default());
+    let began = std::time::Instant::now();
+    for key in &order.keys {
+        let sampler = order_desc(key);
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumStaticSamplers: 1,
+                    pStaticSamplers: &sampler,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: the description points at a live sampler; the blob is read
+        // before it is released.
+        let made = unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).ok().and(blob).and_then(|blob| {
+                let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).ok()
+            })
+        };
+        let Some(root) = made else {
+            // The same list stops at the same place in every run: those
+            // after it are not made first.
+            tracing::warn!(at = order.made, ?key, "a listed static sampler was refused; the rest are not made first");
+            break;
+        };
+        // Kept for the whole run.
+        std::mem::forget(root);
+        order.made += 1;
+    }
+    tracing::info!(
+        made = order.made,
+        listed = order.keys.len(),
+        order = %order.id,
+        ms = began.elapsed().as_millis() as u64,
+        "static samplers made first, in the fixed order (VICTORY_LIBRARY_SAMPLER_ORDER)"
+    );
+    *ORDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(order);
+}
+
+/// Writes the list of static samplers if samplers were added to it.
+fn save_order(dir: &std::path::Path) {
+    let text = {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        match order.as_mut().filter(|o| o.changed) {
+            Some(o) => {
+                o.changed = false;
+                o.text()
+            }
+            None => return,
+        }
+    };
+    if let Err(e) = write_atomically(&dir.join(ORDER_FILE), text.as_bytes()) {
+        tracing::warn!(error = %e, "static sampler order not saved");
+        if let Some(o) = ORDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            o.changed = true;
+        }
+    }
 }
 
 /// Names the pipeline this thread makes next.
@@ -600,14 +907,25 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+    let samplers = STATIC_SAMPLERS.get();
+    let Some(library) = library().filter(|_| samplers != Samplers::Bypass) else {
+        if samplers == Samplers::Bypass && sampler_order() {
+            ORDER_CALLS[2].fetch_add(1, Ordering::Relaxed);
+        }
         MADE.fetch_add(1, Ordering::Relaxed);
         let began = std::time::Instant::now();
         let made = create();
         timed(BYPASS_CALL, began);
         return made;
     };
+    let ordered;
+    let name = if samplers == Samplers::Ordered {
+        ordered = ordered_name(name);
+        &ordered[..]
+    } else {
+        name
+    };
+    let wide = HSTRING::from(name);
     let began = std::time::Instant::now();
     let loaded = {
         let _all = one_call();
@@ -621,6 +939,9 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            if samplers == Samplers::Ordered {
+                ORDER_CALLS[0].fetch_add(1, Ordering::Relaxed);
+            }
             timed(LOAD_CALL, began);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
@@ -639,6 +960,9 @@ pub(crate) fn pipeline(
         pso
     };
     MADE.fetch_add(1, Ordering::Relaxed);
+    if samplers == Samplers::Ordered {
+        ORDER_CALLS[1].fetch_add(1, Ordering::Relaxed);
+    }
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
@@ -674,6 +998,9 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
+    // Before the library: a pipeline stored under the list's name is only
+    // ever loaded with the list it was stored under.
+    save_order(dir);
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
@@ -746,6 +1073,11 @@ pub(crate) fn save(now: bool) {
             // the sampler tables: blocks, slots, stages with a table, stages
             // left static, draws dropped for want of room in the heap.
             sampler_tables = ?crate::pipeline::host::sampler_stats(),
+            // `VICTORY_LIBRARY_SAMPLER_ORDER=1`: static samplers made first,
+            // listed for the next run, and the static-sampler pipelines
+            // loaded from the library, made after a miss (stored), and made
+            // without it (a sampler not made first); all zero without it.
+            sampler_order = ?order_stats(),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -1011,8 +1343,9 @@ mod tests {
     #[test]
     fn pipelines_with_static_samplers_skip_the_library() {
         let looked = std::cell::Cell::new(false);
+        let point = order_desc(&[0, 3, 3, 3, 0, 1, 1, 0, 0, 12f32.to_bits()]);
         {
-            let _guard = with_static_samplers(true);
+            let _guard = with_static_samplers(&[point]);
             let made = pipeline(
                 "with static samplers",
                 |_, _| {
@@ -1024,12 +1357,105 @@ mod tests {
             assert!(made.is_err());
             assert!(!looked.get(), "the library was asked");
             {
-                let _inner = with_static_samplers(false);
-                assert!(!STATIC_SAMPLERS.get());
+                let _inner = with_static_samplers(&[]);
+                assert_eq!(STATIC_SAMPLERS.get(), Samplers::None);
             }
-            assert!(STATIC_SAMPLERS.get());
+            assert_eq!(STATIC_SAMPLERS.get(), Samplers::Bypass);
         }
-        assert!(!STATIC_SAMPLERS.get());
+        assert_eq!(STATIC_SAMPLERS.get(), Samplers::None);
+    }
+
+    fn key(n: u32) -> OrderKey {
+        [21, 3, 3, 3, n, 1, 1, 0, 0, 12f32.to_bits()]
+    }
+
+    /// The list only grows: samplers first seen go at the end, once; a
+    /// pipeline with one not made first this run skips the library, and the
+    /// next run, made from the saved list, keeps every earlier place.
+    #[test]
+    fn the_static_sampler_order_is_only_added_to() {
+        let mut first = SamplerOrder::parse("");
+        assert!(first.keys.is_empty() && first.changed);
+        assert!(!first.place([key(1), key(2)]));
+        assert!(!first.place([key(2), key(3), key(1)]));
+        assert_eq!(first.keys, vec![key(1), key(2), key(3)]);
+        // The next run: all of them made first.
+        let mut second = SamplerOrder::parse(&first.text());
+        assert_eq!((&second.id, &second.keys, second.changed), (&first.id, &first.keys, false));
+        second.made = second.keys.len();
+        assert!(second.place([key(3), key(1)]));
+        assert!(!second.changed);
+        // A new one: this pipeline skips the library, the sampler is listed
+        // after the others.
+        assert!(!second.place([key(1), key(4)]));
+        assert!(second.changed);
+        assert!(!second.place([key(4)]), "not made first in this run");
+        assert_eq!(second.keys, vec![key(1), key(2), key(3), key(4)]);
+        let third = SamplerOrder::parse(&second.text());
+        assert_eq!(third.id, first.id);
+        assert_eq!(third.keys[..3], first.keys[..]);
+        assert_eq!(third.keys[3], key(4));
+    }
+
+    /// A file that is not a list (another header, a damaged line) gives a
+    /// new, empty list with another name: no pipeline stored under the old
+    /// one is loaded with it.
+    #[test]
+    fn a_damaged_static_sampler_order_starts_anew() {
+        let mut order = SamplerOrder::parse("");
+        order.place([key(1)]);
+        let text = order.text();
+        assert!(text.starts_with(ORDER_HEADER));
+        for bad in [
+            text.replace(ORDER_HEADER, "victory static sampler order 2"),
+            format!("{text}0000001 2\n"),
+            text.replacen("00000015", "0000001g", 1),
+            format!("{ORDER_HEADER} \n"),
+            "nonsense".to_owned(),
+        ] {
+            let damaged = SamplerOrder::parse(&bad);
+            assert!(damaged.keys.is_empty(), "{bad:?}");
+            assert_ne!(damaged.id, order.id, "{bad:?}");
+            assert!(damaged.changed);
+        }
+        // Blank lines are skipped.
+        assert_eq!(SamplerOrder::parse(&format!("{text}\n")).keys, order.keys);
+    }
+
+    /// No more than [`ORDER_MAX`] samplers are listed; those past it are
+    /// never made first, so their pipelines keep skipping the library.
+    #[test]
+    fn the_static_sampler_order_has_a_limit() {
+        let mut order = SamplerOrder::parse("");
+        assert!(!order.place((0..ORDER_MAX as u32 + 10).map(key)));
+        assert_eq!(order.keys.len(), ORDER_MAX);
+        order.made = ORDER_MAX;
+        assert!(order.place([key(0), key(ORDER_MAX as u32 - 1)]));
+        assert!(!order.place([key(ORDER_MAX as u32)]));
+        assert_eq!(order.keys.len(), ORDER_MAX);
+    }
+
+    /// A sampler's key is its state, not its register, space or
+    /// visibility, and the sampler made from a key has that key.
+    #[test]
+    fn static_sampler_keys_are_the_state_alone() {
+        let k = [21, 1, 3, 4, 0.5f32.to_bits(), 16, 4, 2, 1f32.to_bits(), 9f32.to_bits()];
+        let mut d = order_desc(&k);
+        assert_eq!(order_key(&d), k);
+        d.ShaderRegister = 5;
+        d.RegisterSpace = 3;
+        d.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        assert_eq!(order_key(&d), k);
+        d.MaxLOD = 10.0;
+        assert_ne!(order_key(&d), k);
+    }
+
+    /// Pipelines whose samplers were made first are named apart from the
+    /// same pipeline stored without the order.
+    #[test]
+    fn ordered_pipelines_have_names_of_their_own() {
+        assert_ne!(ordered_name("abc"), "abc");
+        assert!(ordered_name("abc").starts_with("abc samplers "));
     }
 
     #[test]

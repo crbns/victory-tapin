@@ -963,6 +963,13 @@ pub(crate) fn library_removal_note() -> String {
     library::removal_note()
 }
 
+/// With `VICTORY_LIBRARY_SAMPLER_ORDER=1`, makes the static samplers of the
+/// fixed order before any other root signature (`library::sampler_order`).
+#[cfg(windows)]
+pub(crate) fn sampler_prelude(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    library::sampler_prelude(device);
+}
+
 /// Keeps compiled host pipelines, and the list of title pipelines to start
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]

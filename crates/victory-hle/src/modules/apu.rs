@@ -300,7 +300,11 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => {
+                    let start = std::time::Instant::now();
+                    process(d, connection.options, &command, &mut result);
+                    super::audio::LOAD.opus(start.elapsed());
+                }
                 None => result.error = INVALID_STREAM,
             }
         }
@@ -325,7 +329,7 @@ pub extern "system" fn XApuEnqueueCommand(
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
-    let (output, output_length) = (command.output, command.output_length);
+    let output = command.output;
     result.input = input;
     result.input_length = input_length;
     result.output = output;
@@ -335,8 +339,30 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    // One buffer per calling thread (the title's audio thread) instead of
+    // 45 KiB allocated per packet; still cleared, as a fresh one was.
+    thread_local! {
+        static PCM: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    PCM.with_borrow_mut(|pcm| {
+        pcm.resize(MAX_FRAMES * 2, 0.0);
+        let pcm = &mut pcm[..MAX_FRAMES * channels];
+        pcm.fill(0.0);
+        write_packet(decoder, options, command, result, packet, pcm);
+    });
+}
+
+fn write_packet(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+    packet: &[u8],
+    pcm: &mut [f32],
+) {
+    let channels = decoder.channels();
+    let (output, output_length) = (command.output, command.output_length);
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
