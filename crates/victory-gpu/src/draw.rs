@@ -842,6 +842,21 @@ mod heap_range_tests {
     }
 }
 
+/// Slots a pass makes with the card full, their copies made smaller
+/// (`VICTORY_TEXTURE_PRESSURE_SKIP`), before it holds the rest back as
+/// without the switch.
+const PRESSED_A_PASS: usize = 2048;
+
+/// Copies made smaller let go to be made whole by one pass
+/// (`crate::resource::regrow`), and only while fewer slots than
+/// [`REGROW_WHEN_DUE_UNDER`] are due and the pass got through all of them:
+/// new textures first.
+const REGROW_A_PASS: usize = 32;
+const REGROW_WHEN_DUE_UNDER: usize = 1024;
+
+/// Slots made due again by [`crate::resource::regrow`] since the start.
+pub(crate) static HEAP_TEXTURES_REGROWN: AtomicU64 = AtomicU64::new(0);
+
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -3241,6 +3256,13 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        // While it has none, host copies are made smaller
+        // (`VICTORY_TEXTURE_PRESSURE_SKIP`, `crate::resource::pressure_skip`)
+        // and the slots that need one are made, not held back, within the
+        // card's real use (`memory_now`, asked again as below).
+        crate::resource::set_pressure(!room);
+        let mut memory_now = memory;
+        let mut pressed = 0usize;
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3530,7 +3552,21 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
-                if !has_its_texture {
+                // Made smaller instead (`VICTORY_TEXTURE_PRESSURE_SKIP`):
+                // the slot shows its own texture, blurred, at once.
+                let smaller = !has_its_texture
+                    && crate::resource::pressure_skip() > 0
+                    && pressed < PRESSED_A_PASS
+                    && rest(6, || {
+                        let wanted =
+                            held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
+                        matches!(wanted, Some(View::Shader(wanted, _))
+                            if crate::resource::pressure_admits(wanted as This, memory_now))
+                    });
+                if smaller {
+                    pressed += 1;
+                }
+                if !has_its_texture && !smaller {
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3546,7 +3582,7 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                let n = if smaller { 2 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
                 if n == 1 || n.is_multiple_of(500) {
                     tracing::info!(
                         so_far = n,
@@ -3830,6 +3866,15 @@ impl State {
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
                 room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                crate::resource::set_pressure(!room);
+            } else if !room && pressed > 0 && since_asked >= 16 << 20 {
+                // Copies made smaller take the card too: its real use is
+                // asked again for the ceiling (and the room, which may be
+                // back).
+                since_asked = 0;
+                memory_now = crate::host::host().and_then(|h| h.video_memory());
+                room = rest(6, || crate::resource::room(memory_now));
+                crate::resource::set_pressure(!room);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
@@ -3841,6 +3886,21 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        // With room to spare and few slots due, copies made smaller for want
+        // of room are made whole again, the oldest first
+        // (`VICTORY_TEXTURE_PRESSURE_SKIP`, `crate::resource::regrow`).
+        if room
+            && served
+            && frame_pass
+            && on_time < REGROW_WHEN_DUE_UNDER
+            && crate::resource::pressure_skip() > 0
+            && crate::resource::pressured_waiting() > 0
+            && crate::resource::regrow_room(crate::host::host().and_then(|h| h.video_memory()))
+        {
+            let starts = crate::resource::regrow(REGROW_A_PASS);
+            let due = host.texture_slots_regrow(&starts, frame);
+            HEAP_TEXTURES_REGROWN.fetch_add(due as u64, Ordering::Relaxed);
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

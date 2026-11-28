@@ -400,6 +400,51 @@ fn waited_by(first: usize) -> String {
     )
 }
 
+/// `VICTORY_RESIDENCY_PRIORITY=1` (off by default: nothing is said to the
+/// system, as before): memory of ours the card reads or writes every frame
+/// (render targets, depth and unordered access textures of the title, and
+/// buffers in the card's memory: card copies of title buffers, indirect
+/// arguments) is marked `D3D12_RESIDENCY_PRIORITY_HIGH`, so that when the
+/// process goes over its budget the system moves textures the title fills
+/// (normal priority) into the PC's memory before them. Nothing is made or
+/// kept that would not be; it changes only what the system demotes first.
+/// The layer never said anything of the kind (`SetResidencyPriority` was
+/// never called), and the card stood at 6,882 of 6,953 MB in run
+/// 20261127-234842.
+pub(crate) fn residency_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_some_and(|v| v == "1"))
+}
+
+/// Objects marked by [`keep_high`], and the marks the system refused.
+pub(crate) static PRIORITY_HIGH: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Marks `object` (a heap or committed resource) high priority for
+/// residency, with [`residency_priority`]. A placed resource cannot be
+/// marked (its heap is): the system refuses it, counted.
+pub(crate) fn keep_high(device: &ID3D12Device, object: &impl Interface) {
+    if !residency_priority() {
+        return;
+    }
+    let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        PRIORITY_HIGH[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let objects = [Some(object)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    // SAFETY: one live object of the device's and its priority.
+    let done = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    PRIORITY_HIGH[usize::from(done.is_err())].fetch_add(1, Ordering::Relaxed);
+    let n = PRIORITY_HIGH[0].load(Ordering::Relaxed) + PRIORITY_HIGH[1].load(Ordering::Relaxed);
+    if n == 1 || n.is_power_of_two() && n >= 1024 {
+        tracing::info!(
+            marked = PRIORITY_HIGH[0].load(Ordering::Relaxed),
+            refused = PRIORITY_HIGH[1].load(Ordering::Relaxed),
+            "memory of ours marked high priority for residency (VICTORY_RESIDENCY_PRIORITY=1)"
+        );
+    }
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
@@ -11233,6 +11278,9 @@ impl Meter {
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < line && !capped { "room" } else { "no room, new textures wait" }
                     );
+                    // Where the card's memory is by kind, and how the
+                    // queue serves (`VICTORY_TEXTURE_STATS=1`).
+                    crate::texstats::line(host().and_then(|h| h.video_memory()));
                     // The gate on new texture blocks (`VICTORY_POOL_GATE=1`,
                     // `crate::pool::gate`; fxceless 2eade68c) and how full the
                     // blocks are.
@@ -12459,6 +12507,11 @@ impl Host {
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            keep_high(&self.device, b);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {

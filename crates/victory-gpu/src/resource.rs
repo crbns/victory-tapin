@@ -1252,6 +1252,10 @@ pub(crate) struct HostTexture {
     /// detail cap ([`skip_levels`]): the copy is let go if the card copies
     /// into or out of the texture ([`uncap`]).
     pub(crate) capped: bool,
+    /// Made without more levels than that because the card had no room for
+    /// new textures ([`pressure_skip`], `VICTORY_TEXTURE_PRESSURE_SKIP`): let
+    /// go and made whole again once it has ([`regrow`]).
+    pub(crate) pressured: bool,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
     /// Made in place of one with fewer levels: the slots that show that one
@@ -1444,6 +1448,13 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
+    // A copy made smaller for want of room is made whole by [`regrow`]
+    // alone, once the card has room: here it would be let go at every view
+    // made of it, and made small again while the card is full.
+    if host.pressured {
+        r.host.wanted.fetch_min(first, Relaxed);
+        return;
+    }
     // (Under the detail cap a view from level 0 has the levels the cap
     // leaves: no new copy for it.)
     if host.base == 0 || host.base <= base_level(&r.desc, first.max(cap_of(r))) {
@@ -1585,6 +1596,249 @@ fn cap_of(r: &Resource) -> u32 {
 /// their texture ([`uncap`]).
 #[cfg(windows)]
 pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+// Textures made smaller while the card has no room
+// (`VICTORY_TEXTURE_PRESSURE_SKIP`), and made whole again once it has.
+
+/// `VICTORY_TEXTURE_PRESSURE_SKIP=<n>` (0 to 4; 0, the default: off, as
+/// before): while the card has no room for new textures ([`room`]), a
+/// texture the title fills, places in its memory, 2D, one layer, gets a
+/// host copy without up to `n` more of its most detailed levels than it
+/// would have had (never under [`pressure_min_side`] texels on the shorter
+/// side, two levels kept), and the texture pass makes it instead of holding
+/// its slot back (`draw.rs` `heap_textures`), while the card's real use is
+/// under [`pressure_ceiling_percent`] of its budget. The slot then shows its
+/// own texture, blurred, instead of another texture (`VICTORY_KEEP_SHOWN`)
+/// or the neutral one for the frames of about four seconds at a time it
+/// was held back: in run 20261127-234842, 88,733 slots were held back in
+/// the 5 s around 307 s, and in 20261127-230321 a decal's picture showed
+/// another texture for some 750 frames. Such a copy is made whole again
+/// ([`regrow`]) once the card has room with a margin ([`regrow_room`]). At
+/// 2 levels a copy is about a sixteenth of what it would have been.
+#[cfg(windows)]
+pub(crate) fn pressure_skip() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_TEXTURE_PRESSURE_SKIP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(4);
+        if n > 0 {
+            tracing::info!(
+                levels = n,
+                min_side = pressure_min_side(),
+                ceiling_percent = pressure_ceiling_percent(),
+                regrow_margin_mb = regrow_margin() >> 20,
+                "textures made without up to that many more levels while the card has no room, made whole again when it has (VICTORY_TEXTURE_PRESSURE_SKIP)"
+            );
+        }
+        n
+    })
+}
+
+/// The shorter side, in texels, a texture made smaller for want of room
+/// keeps at least ([`pressure_skip`]): `VICTORY_TEXTURE_PRESSURE_MIN` (64).
+#[cfg(windows)]
+fn pressure_min_side() -> u32 {
+    static SIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SIDE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_PRESSURE_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(64, |side| side.max(4))
+    })
+}
+
+/// The share of the card's budget, in percent of its real use, up to which
+/// the texture pass makes smaller copies while the card has no room
+/// ([`pressure_skip`]): `VICTORY_TEXTURE_PRESSURE_PCT` (97, 80 to 100).
+/// Above it slots are held back, as without the switch.
+#[cfg(windows)]
+pub(crate) fn pressure_ceiling_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_PRESSURE_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(97, |percent| percent.clamp(80, 100))
+    })
+}
+
+/// How far under the queue's line ([`room_line`]) the card's weighed use
+/// must be before copies made smaller are made whole again ([`regrow`]):
+/// `VICTORY_TEXTURE_REGROW_MARGIN_MB` (384). The hysteresis between "no
+/// room" and "room to grow": regrown copies take that room again.
+#[cfg(windows)]
+fn regrow_margin() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_REGROW_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(384)
+    }) << 20
+}
+
+/// The card has no room for new textures, as the texture pass last found
+/// ([`set_pressure`]).
+#[cfg(windows)]
+static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The texture pass says whether the card has room ([`room`]).
+#[cfg(windows)]
+pub(crate) fn set_pressure(no_room: bool) {
+    if pressure_skip() > 0 && PRESSED.load(std::sync::atomic::Ordering::Relaxed) != no_room {
+        PRESSED.store(no_room, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether host copies are made smaller now ([`pressure_skip`]).
+#[cfg(windows)]
+pub(crate) fn pressure() -> bool {
+    pressure_skip() > 0 && PRESSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many more levels than `level` a copy made for want of room leaves
+/// out, of a texture of `width` x `height` with `levels` levels: up to
+/// `skip`, so that two levels at least are kept and the shorter side of the
+/// copy's first level is `min_side` texels or more.
+#[cfg(any(windows, test))]
+fn pressure_levels(width: u64, height: u32, levels: u16, level: u32, skip: u32, min_side: u32) -> u32 {
+    let shorter = width.min(u64::from(height));
+    (0..=skip)
+        .rev()
+        .find(|&n| {
+            let base = level + n;
+            base < 32 && u32::from(levels) > base + 1 && (shorter >> base) >= u64::from(min_side)
+        })
+        .unwrap_or(0)
+}
+
+/// Whether the texture pass may make the host copy of title texture `this`
+/// while the card has no room ([`pressure_skip`]): the card's real use
+/// (`memory`) is under [`pressure_ceiling_percent`] of its budget, and the
+/// copy will be made smaller, or is small whole (256 KiB at most). The
+/// caller saw the card without room.
+#[cfg(windows)]
+pub(crate) fn pressure_admits(this: This, memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const SMALL: u64 = 256 << 10;
+    const TEXTURE_2D: u32 = 3;
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    if pressure_skip() == 0 || this.is_null() || !under_ceiling(used, budget, Some(pressure_ceiling_percent())) {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || !fills(&r.desc) {
+        return false;
+    }
+    let d = &r.desc;
+    let whole = footprint(d).map_or(u64::MAX, |f| f.size);
+    let smaller = d.dimension == TEXTURE_2D
+        && d.depth_or_array_size == 1
+        && d.mip_levels > 1
+        && d.sample_count <= 1
+        && r.host.placed.load(Relaxed)
+        && held_only()
+        && !r.host.uncapped.load(Relaxed)
+        && pressure_levels(d.width, d.height, d.mip_levels, cap_of(r), pressure_skip(), pressure_min_side()) > 0;
+    let admitted = smaller || whole <= SMALL;
+    PRESSURE[if admitted { P_ADMITTED } else { P_REFUSED }].fetch_add(1, Relaxed);
+    admitted
+}
+
+/// The card's weighed use is under the queue's line by [`regrow_margin`]
+/// or more: copies made smaller may be made whole again ([`regrow`]).
+#[cfg(windows)]
+pub(crate) fn regrow_room(memory: Option<[u64; 4]>) -> bool {
+    match memory {
+        Some([budget, used, ..]) => {
+            pressure_skip() > 0
+                && under_ceiling(used, budget, ceiling_percent())
+                && weighed(budget, used) + regrow_margin() < room_line(budget)
+        }
+        None => false,
+    }
+}
+
+/// Title textures whose host copy was made smaller for want of room, in the
+/// order made: the texture and where its memory starts.
+#[cfg(windows)]
+static PRESSURED: std::sync::Mutex<std::collections::VecDeque<(usize, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Lets go of the host copies of up to `most` of the textures made smaller
+/// for want of room ([`pressure_skip`]), the oldest first, as
+/// [`want_level`] lets go of one without a level a view asks for: the next
+/// use makes it whole, and the slots that show the old one go on showing it
+/// until then. Returns where the memory of each starts, whose slots the
+/// texture pass makes due. Call while [`regrow_room`].
+#[cfg(windows)]
+pub(crate) fn regrow(most: usize) -> Vec<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (Taken first and let go: `hosted` notes a copy here under the
+    // texture's lock, which is taken below.)
+    let taken: Vec<(usize, u64)> = {
+        let mut list = PRESSURED.lock().unwrap_or_else(|e| e.into_inner());
+        let n = most.min(list.len());
+        list.drain(..n).collect()
+    };
+    if taken.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(taken.len());
+    // A texture leaves the table before it is freed, under this lock.
+    let all = textures();
+    for (at, start) in taken {
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: in the table, which is held.
+        let r = unsafe { &*(at as *const Resource) };
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !made.as_ref().is_some_and(|(host, _)| host.pressured) {
+            continue;
+        }
+        // Under the lock, as in `want_level`.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        if let Some(old) = made.take() {
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
+        PRESSURE[P_REGROWN].fetch_add(1, Relaxed);
+        out.push(start);
+    }
+    out
+}
+
+/// Textures made smaller for want of room waiting to be made whole.
+#[cfg(windows)]
+pub(crate) fn pressured_waiting() -> u64 {
+    PRESSURED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
+
+/// Counts of [`pressure_skip`] since the start: copies made smaller, their
+/// bytes, the bytes they would have had; alive now and their bytes; let go
+/// to be made whole ([`regrow`]); slots the pass made with the card full
+/// ([`pressure_admits`]) and those it held back all the same.
+#[cfg(windows)]
+pub(crate) static PRESSURE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+#[cfg(windows)]
+pub(crate) const P_MADE: usize = 0;
+#[cfg(windows)]
+pub(crate) const P_MADE_BYTES: usize = 1;
+#[cfg(windows)]
+pub(crate) const P_WHOLE_BYTES: usize = 2;
+#[cfg(windows)]
+pub(crate) const P_ALIVE: usize = 3;
+#[cfg(windows)]
+pub(crate) const P_ALIVE_BYTES: usize = 4;
+#[cfg(windows)]
+pub(crate) const P_REGROWN: usize = 5;
+#[cfg(windows)]
+pub(crate) const P_ADMITTED: usize = 6;
+#[cfg(windows)]
+pub(crate) const P_REFUSED: usize = 7;
 
 /// The card is about to copy into or out of title texture `this`
 /// (`list.rs` copies and resolves, `texture.rs` `alias`): the subresources
@@ -1906,17 +2160,29 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // detailed ones it leaves out ([`cap_of`]).
         let mut base = 0;
         let mut capped = false;
+        // (With the card full, `VICTORY_TEXTURE_PRESSURE_SKIP`: the bytes the
+        // copy would have had with the levels it leaves out.)
+        let mut pressured = None;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             let asked = if first == u32::MAX { 0 } else { base_level(&r.desc, first) };
             let cap = cap_of(r);
-            base = match (cap, first) {
-                (0, _) => asked,
-                (cap, u32::MAX) => base_level(&r.desc, cap),
-                (cap, first) => base_level(&r.desc, first.max(cap)),
-            };
+            // (`base_level` of level 0 is 0: the same as before with no cap
+            // and nothing asked.)
+            let level = if first == u32::MAX { cap } else { first.max(cap) };
+            let without = base_level(&r.desc, level);
+            base = without;
+            if pressure() && !r.host.uncapped.load(Relaxed) {
+                let d = &r.desc;
+                let extra = pressure_levels(d.width, d.height, d.mip_levels, level, pressure_skip(), pressure_min_side());
+                let more = if extra > 0 { base_level(d, level + extra) } else { without };
+                if more > without {
+                    pressured = Some(footprint(&d.from_level(without)).map_or(0, |f| f.size));
+                    base = more;
+                }
+            }
             capped = base > asked;
         }
         let texture = match texture {
@@ -1950,6 +2216,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.base = base;
         host.capped = capped;
+        if let Some(whole) = pressured {
+            host.pressured = true;
+            PRESSURE[P_MADE].fetch_add(1, Relaxed);
+            PRESSURE[P_MADE_BYTES].fetch_add(host.bytes, Relaxed);
+            PRESSURE[P_WHOLE_BYTES].fetch_add(whole, Relaxed);
+            PRESSURE[P_ALIVE].fetch_add(1, Relaxed);
+            PRESSURE[P_ALIVE_BYTES].fetch_add(host.bytes, Relaxed);
+            PRESSURED.lock().unwrap_or_else(|e| e.into_inner()).push_back((this as usize, r.data() as u64));
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -1963,6 +2238,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
+        } else if let Some(h) = crate::host::host() {
+            // A target, depth or unordered access texture: read and written
+            // every frame (`VICTORY_RESIDENCY_PRIORITY=1`).
+            crate::host::keep_high(&h.device, &host.texture);
         }
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
@@ -3155,6 +3434,7 @@ impl HostTexture {
             tiled: None,
             base: 0,
             capped: false,
+            pressured: false,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -3181,6 +3461,7 @@ impl HostTexture {
             tiled: Some(tiled),
             base: 0,
             capped: false,
+            pressured: false,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -3199,6 +3480,10 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.pressured {
+            PRESSURE[P_ALIVE].fetch_sub(1, Relaxed);
+            PRESSURE[P_ALIVE_BYTES].fetch_sub(self.bytes, Relaxed);
         }
     }
 }
@@ -5545,6 +5830,26 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!cap_fits(2048, 2048, 2, 1, 256));
         assert!(!cap_fits(1024, 128, 11, 1, 256));
         assert!(!cap_fits(2048, 2048, 12, 0, 256));
+    }
+
+    /// A copy made for want of room leaves out up to the levels asked
+    /// beyond the first it would have had, keeps two levels and the
+    /// shorter side it must.
+    #[test]
+    fn pressure_leaves_out_levels_within_the_side_and_levels_kept() {
+        // 2048 x 2048, 12 levels, from level 1 (the detail cap): 2 more.
+        assert_eq!(pressure_levels(2048, 2048, 12, 1, 2, 64), 2);
+        // 256 x 128 from level 0: 128 >> 1 = 64 is the least, so 1.
+        assert_eq!(pressure_levels(256, 128, 9, 0, 2, 64), 1);
+        // Already at the side: none.
+        assert_eq!(pressure_levels(64, 64, 7, 0, 2, 64), 0);
+        // Two levels are kept: 3 levels from level 0 leave out 1 at most.
+        assert_eq!(pressure_levels(4096, 4096, 3, 0, 4, 4), 1);
+        assert_eq!(pressure_levels(4096, 4096, 2, 0, 4, 4), 0);
+        // Off.
+        assert_eq!(pressure_levels(4096, 4096, 13, 0, 0, 4), 0);
+        // A level past the shift's width is never taken.
+        assert_eq!(pressure_levels(u64::MAX, u32::MAX, u16::MAX, 30, 4, 1), 1);
     }
 
     /// The texture queue's line: the budget less 768 MiB or 5 %, never under

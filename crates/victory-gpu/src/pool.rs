@@ -577,6 +577,13 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// Bytes of the blocks of textures and of staging buffers there are (the
+/// first the card's memory, the second the PC's), for the texture stats
+/// line (`VICTORY_TEXTURE_STATS=1`).
+pub(crate) fn blocks_bytes() -> [u64; 2] {
+    [lock(&TEXTURES).blocks() as u64 * BLOCK, lock(&STAGING).blocks() as u64 * BLOCK]
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {

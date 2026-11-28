@@ -50,6 +50,30 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's own memory, for [`XMemGetWorkingSetStatistics`] under
+/// `VICTORY_XMEM_USED=title`: physical pages it holds now (count), and bytes
+/// it committed through [`XMemVirtualAlloc`] since the start (frees are not
+/// taken off: an upper bound).
+static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
+static TITLE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// What [`XMemGetWorkingSetStatistics`] reports as the title's use
+/// (`VICTORY_XMEM_USED`): `process` (default, as before) all our process
+/// has committed, the layer's own memory and its copies included (8,530 to
+/// 9,095 MB against a limit of 7,776 MB at the first ask of every run of
+/// 2026-11-27: the title is told it is over its limit before it starts);
+/// `title` the title's own physical pages and committed virtual memory
+/// ([`TITLE_PAGES`], [`TITLE_COMMITTED`]), never more than the process's.
+fn used_is_title() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_XMEM_USED").is_ok_and(|v| v.trim() == "title"));
+    *ON
+}
+
+/// The title's own use as [`used_is_title`] counts it, at most `process`.
+fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
+    pages.saturating_mul(PAGE).saturating_add(committed).min(process)
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -183,6 +207,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
@@ -747,6 +774,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    TITLE_PAGES.fetch_add(n, Ordering::Relaxed);
     1
 }
 
@@ -766,6 +794,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    let _ = TITLE_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(gone.len())));
     drop(gone);
     1
 }
@@ -2694,9 +2723,11 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let process = counters.PagefileUsage;
+    let own = title_own_use(TITLE_PAGES.load(Ordering::Relaxed), TITLE_COMMITTED.load(Ordering::Relaxed), process);
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: if used_is_title() { own } else { process },
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -2716,6 +2747,9 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            process_mb = process >> 20,
+            title_own_mb = own >> 20,
+            reported = if used_is_title() { "title (VICTORY_XMEM_USED=title)" } else { "process" },
             "the title asks how much memory it uses"
         );
     }
@@ -2899,6 +2933,13 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn the_title_own_use_is_its_pages_and_commits_at_most_the_process() {
+        assert_eq!(title_own_use(2, 4096, 1 << 30), 2 * PAGE + 4096);
+        assert_eq!(title_own_use(1 << 20, 0, 1 << 30), 1 << 30, "never more than the process");
+        assert_eq!(title_own_use(usize::MAX, usize::MAX, 7), 7);
     }
 
     #[test]

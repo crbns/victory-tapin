@@ -1374,25 +1374,59 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_as(max, fresh_first())
+    }
+
+    /// [`Due::ordered`]; with `fresh_first` ([`fresh_first`]) the slots
+    /// uploaded whole and only looked at again (they show their own
+    /// texture already) come after the slots never served, not before.
+    fn ordered_as(self, max: usize, fresh_first: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         let Due { mut again, mut fresh } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        // (Looked at again because their memory was not there or only in
+        // part: those still wait for their first whole upload.)
+        let (rechecks, again): (Vec<_>, Vec<_>) =
+            if fresh_first { again.into_iter().partition(|a| a.3.is_some()) } else { (Vec::new(), again) };
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
+            known.push(None);
             new += 1;
             if new < old && order.len() < max {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
+                known.push(None);
             }
         }
+        for &(_, index, write, checked) in &rechecks {
+            if order.len() >= max {
+                break;
+            }
+            order.push((index, write));
+            known.push(checked);
+        }
         order.truncate(max);
+        known.truncate(order.len());
         known.resize(order.len(), None);
         (order, known)
     }
+}
+
+/// Whether the slots due are served with the ones never uploaded first and
+/// the slots only looked at again for a change last
+/// (`VICTORY_QUEUE_FRESH_FIRST=1`; off by default: those looked at again
+/// first, as before). A slot looked at again shows its own texture already;
+/// one never served shows another texture (`VICTORY_KEEP_SHOWN`), the
+/// neutral one, or nothing. In run 20261127-234842 the queue held 8,492
+/// slots uploaded whole and waiting for a look again beside 9,185 due, and
+/// a pass of 16 ms (`VICTORY_TEXTURE_STAGE_MS`) took the looks first.
+pub(crate) fn fresh_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_FRESH_FIRST").is_some_and(|v| v == "1"))
 }
 
 impl TextureQueue {
@@ -1537,6 +1571,7 @@ impl TextureQueue {
             return;
         }
         let (which, frames) = if w.looks == 0 {
+            FIRST_SHOWN[first_shown_bucket(frame.saturating_sub(w.written))].fetch_add(1, Relaxed);
             (0, frame.saturating_sub(w.due.max(w.written)))
         } else {
             (3, frame.saturating_sub(w.written))
@@ -1545,6 +1580,34 @@ impl TextureQueue {
         SERVED[which + 1].fetch_add(frames, Relaxed);
         SERVED[which + 2].fetch_max(frames, Relaxed);
     }
+}
+
+/// Slots of textures picked by index served for the first time at their
+/// first look, by the frames from their write to then (not from when they
+/// were due: a slot held back for room is due again only later): up to 1,
+/// 4, 16, 64, 256, 1024 frames, more; since the start
+/// (`VICTORY_TEXTURE_STATS=1` prints them).
+pub(crate) static FIRST_SHOWN: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// [`FIRST_SHOWN`]'s bucket for `frames` from a slot's write.
+pub(crate) fn first_shown_bucket(frames: u64) -> usize {
+    match frames {
+        0..=1 => 0,
+        2..=4 => 1,
+        5..=16 => 2,
+        17..=64 => 3,
+        65..=256 => 4,
+        257..=1024 => 5,
+        _ => 6,
+    }
+}
+
+/// Slots that kept showing another texture while theirs waited
+/// (`VICTORY_KEEP_SHOWN`), and those given the neutral texture while they
+/// waited for an upload, since the start (`VICTORY_TEXTURE_STATS=1`).
+pub(crate) fn kept_and_neutral() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [REWRITTEN[4].load(Relaxed), LATE[3].load(Relaxed)]
 }
 
 /// Slots of textures picked by index the pass served for the first time,
@@ -2759,6 +2822,30 @@ impl HostHeap {
             textures.changed(slot, frame, frame + 1);
         }
         crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        slots.len()
+    }
+
+    /// The placed textures whose memory starts at `starts` had their host
+    /// copies, made smaller for want of room, let go to be made whole
+    /// (`crate::resource::regrow`, `VICTORY_TEXTURE_PRESSURE_SKIP`): their
+    /// slots are due from `frame` on, as memory mapped under them would make
+    /// them. Slots tables read are left to their draws. Returns how many
+    /// slots it made due.
+    pub(crate) fn texture_slots_regrow(&self, starts: &[u64], frame: u64) -> usize {
+        if self.sampler || starts.is_empty() {
+            return 0;
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut textures = self.queue(super::queue_site::MADE_DUE);
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
         slots.len()
     }
 
@@ -6412,6 +6499,37 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    /// With `VICTORY_QUEUE_FRESH_FIRST` the slots only looked at again for a
+    /// change come after the slots never served; the slots looked at again
+    /// because their memory was not there stay first; what the queue knew
+    /// of each stays beside it; and `max` still bounds the order.
+    #[test]
+    fn fresh_first_serves_slots_never_served_before_looks_again() {
+        let mut q = TextureQueue::default();
+        for i in 0..4u32 {
+            q.written(10 + i, u64::from(i) + 1, 0, false);
+        }
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w10, w11) = (write(&q, 10), write(&q, 11));
+        // Slot 10 uploaded whole, looked at again from frame 5; slot 11's
+        // memory not there, looked at again from frame 6.
+        q.recheck(10, w10, 5, (0x1_0000, 4096), 7, 0, 4);
+        q.later(11, w11, 5, 1);
+        let (order, known) = q.due_and_census(9).0.ordered_as(100, false);
+        let order: Vec<u32> = order.iter().map(|d| d.0).collect();
+        assert_eq!(order[..2], [11, 10], "as before: those looked at before first");
+        assert!(known[1].is_some());
+        let (order, known) = q.due_and_census(9).0.ordered_as(100, true);
+        let slots: Vec<u32> = order.iter().map(|d| d.0).collect();
+        assert_eq!(slots, [11, 13, 12, 10]);
+        assert_eq!(known.len(), order.len());
+        assert!(known[..3].iter().all(Option::is_none));
+        assert_eq!(known[3].map(|c| c.2), Some(7));
+        let (order, known) = q.due_and_census(9).0.ordered_as(2, true);
+        assert_eq!((order.len(), known.len()), (2, 2));
+        assert_eq!(order[1].0, 13);
     }
 
     /// A slot uploaded whole that waits for a look again is counted apart:

@@ -3705,6 +3705,13 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// [`LIVE`], for the texture stats line (`VICTORY_TEXTURE_STATS=1`): each
+/// such copy has a side in the PC's memory the card can read (all but the
+/// ones mapped on the card, `VICTORY_WC_BAR`).
+pub(crate) fn live_copies() -> [u64; 2] {
+    [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {

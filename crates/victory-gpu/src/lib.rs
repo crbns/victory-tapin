@@ -126,6 +126,8 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod texstats;
 
 #[cfg(windows)]
 pub use host::on_failure;
