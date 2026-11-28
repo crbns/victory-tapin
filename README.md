@@ -1,379 +1,372 @@
-# VIctory-NVIDIA-RT
+# VIctory-8GB
 
-A fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) with the work from
-[pull request #18](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/18): higher frame rates,
-32:9 and HDR10, a one-click launcher with every option, and the groundwork for the title's ray
-tracing on the RTX cores.
+A fork of [VIctory](https://github.com/Marvisak/VIctory), the compatibility layer that runs an Xbox Series
+title natively on Windows from files **you** supply, built for **cards with little video memory: 8 GB and
+below**. It is tested on an RTX 3070 8 GB, a Ryzen 9 3900X and 32 GB of RAM, in the title's Series S profile at
+1920x1080 with the title's own upscaler (no DLSS).
 
-**Download:** [latest test build](https://github.com/Kemerd/VIctory-NVIDIA-RT/releases) (`victory.exe` + `PLAY.cmd`).
-Put both next to your own `game_scarlett_master.exe` and double-click `PLAY.cmd`.
+The other forks are tuned for 12 to 32 GB cards, where the layer can afford to keep a copy of everything. On an
+8 GB card that runs out within minutes of reaching the open world, and what you see then is not a crash but a
+wrong picture: purple and lime road markings, black roads, chrome cars, blank signs, textures that stay grey for
+twenty seconds. This fork is about making the memory that is there go to the things on screen, and about
+measuring where it goes.
 
-| RTX 5090, 2560x1440, DLSS Quality, open world, no frame generation | official settings | this fork (fast) |
-|---|---|---|
-| median | 11.8 fps | **21.9 fps** |
-| best | 18.3 fps | **31.9 fps** |
+> **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
+> title (the Xbox Series build v1.0.2.1 dump). It is not affiliated with or endorsed by the title's developer or
+> publisher, nor by NVIDIA, AMD or Microsoft. See [docs/asset-policy.md](docs/asset-policy.md).
 
-## The launcher, `PLAY.cmd`
+It stands on [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT) (which carries
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), Marvisak's VIctory and
+[fxceless/victory-fork](https://github.com/fxceless/victory-fork)), plus 21 builds of our own work on top. The
+history is kept: each `fox2 rN` commit is one build as it was tested, so the diff between two commits is what
+changed between two test runs. Kemerd's README, with the upstream one under it, is in
+[docs/README-kemerd.md](docs/README-kemerd.md).
 
-Enter starts with the recommended settings, or with your last ones. **C** walks through eight choices:
+## Contents
 
-1. **Resolution:** 2560x1440, 1920x1080 upscaled to 1440, 3840x2160, **5120x1440 (32:9)**, **3440x1440 (21:9)**, 2560x1080, or any width x height.
-2. **Console profile:** Series X (sharper) or Series S (faster).
-3. **DLSS:** Quality, Balanced, Performance, DLAA or off.
-4. **Frame generation:** ready to switch on in F1, **2x to 6x** from the start (3x and up need an RTX 50), or not loaded.
-5. **HDR10** on or off (turn Windows HDR on first).
-6. **Frame cap:** none, 30, 60, 120, 144 or any.
-7. **Interface on ultrawide screens:** kept 16:9 in the middle, or stretched.
-8. **Speed:** fast (recommended), plain (the official release's settings), or fast with the title's own ray tracing (experimental, 5-8 fps).
+- [What eats video memory in this title](#what-eats-video-memory-in-this-title)
+- [What this fork does about it](#what-this-fork-does-about-it)
+- [Status and measured numbers](#status-and-measured-numbers)
+- [Other fixes in this fork](#other-fixes-in-this-fork)
+- [Known problems](#known-problems)
+- [How to run it](#how-to-run-it)
+- [The switches of the low-memory set](#the-switches-of-the-low-memory-set)
+- [Roadmap](#roadmap)
+- [Hardware tested](#hardware-tested)
+- [Credits](#credits)
+- [Licence](#licence)
 
-The choices are remembered; `PLAY.cmd last` starts with no questions. The launcher's resolution, DLSS, frame
-generation and HDR choices win over the ones the F1 menu saved; every other F1 choice is kept.
+## What eats video memory in this title
 
-## What this fork adds
+On the console the processor and the graphics chip share one pool of memory. On a PC they do not, so the layer
+keeps a copy on the card of what the title wrote in its own memory, notices when the title changes it, and moves
+it again. On an 8 GB card Windows gives the layer a budget of about **6.7 to 7.25 GB**. In a busy street (build
+r20, measured from the log lines) it went like this:
 
-- **Pipelines from pieces.** The title builds many pipelines from loose pieces (console code, metadata and
-  register packets) instead of finished containers. They are now assembled and translated, so those draws happen.
-  A stage that does not translate refuses its pipeline when it is created and the title falls back, so it is never
-  worse than before. Graphics only for now; compute from pieces is being fixed.
-- **The submitting thread in parallel:** one refresh step per list instead of about 52,000 single steps a frame,
-  title writes that clear only the refreshes they overlap, merges that read only the 4 KiB parts written, and
-  `ExecuteCommandLists` on a thread of its own.
-- **Faster loading:** pipelines with static samplers are stored as a sampler table and kept in the pipeline
-  library, instead of about 1,100 being made again by the driver every run (1.4 s each).
-- **32:9 and HDR10.** The display mode is patched wider, so the camera, culling and motion vectors are made for
-  the wide picture; the interface stays 16:9 in the middle. The upload memory that crashed 32:9 runs is fixed.
-- **Ray tracing.** The title's own builder calls are interposed (`VICTORY_RT_NATIVE=1`). It works, at 5-8 fps.
-  Next: a builder of our own and the title's two traversal loop shapes on RayQuery, then DLSS Ray Reconstruction.
+| On the card | MB | |
+|---|---:|---|
+| Textures the title fills | **2,285** | the only part the player sees directly: about a third of the card |
+| Free inside texture blocks | 250 to 930 | counted as free, but a large texture needs one unbroken range |
+| Render targets, depth, UAV textures | 1,000 to 1,400 | |
+| Card copies of title buffers | 997 | 518 copies |
+| Title buffers mapped through Resizable BAR | 484 | 2,921 buffers (`VICTORY_WC_BAR`) |
+| The rest: pipelines, descriptor heaps, lists, scratch, swap chain | 500 to 1,000 | |
+| **Whole use** | **6,302 to 6,882** | of a budget of 6,953 to 7,098 |
 
-## Building it
+And in the PC's memory, counted by Windows as "shared" GPU memory, another **4 to 5.2 GB**: not textures pushed out
+of the card, but our own system-memory sides of every title buffer (each rounded up to 64 KiB), staging, upload
+rings and read-backs. That costs RAM: with 2.7 GB of physical memory left, the layer goes into host-memory
+pressure mode, which slows texture prefetch.
 
-```powershell
-git clone https://github.com/Kemerd/VIctory-NVIDIA-RT
-cd VIctory-NVIDIA-RT
-.\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Fast
-```
+What made the picture wrong was not the uploads (about 100 MB/s, never the bottleneck) but the **room test**. Over
+90 % of the budget, every texture that needed a new copy was held back for 100 to 256 frames (8 to 20 s), then
+came back, found no room again, and was held again. Meanwhile its slot showed whatever texture was there before.
+At one spike 9,185 textures were waiting, the oldest written 79 frames earlier, and about 1,700 slots a second
+were showing another texture.
 
-Everything below is the upstream README.
+Two more limits matter on NVIDIA cards:
 
----
+- **The view heap cap.** The driver gives a shader-visible view heap at most 1,000,000 slots. The title's heap
+  has 1,245,184. Title slots 0 to 737,854 map one to one. Slots 737,855 to 999,998 hold our own per-draw views,
+  so a shader that picks a title slot in that band by index reads another draw's constants or texture, and slots
+  from 999,999 on read nothing. This is the leading explanation of the lime vehicles (below). A probe and a view
+  map that remaps those slots are being written and are **not in this snapshot**.
+- **What the title is told.** The title asks how much memory it uses (`XMemGetWorkingSetStatistics`) once. It was
+  told 9,031 MB against a limit of 7,776 MB, because "used" was our whole process. A title that believes it is over
+  its limit may stream less detail.
 
-# VIctory on NVIDIA
+## What this fork does about it
 
-## Quick start: how to run it
+All of these are switches (off unless set; the launcher below sets them):
 
-**The easy way: one file, nothing to build**
+- **A smaller copy instead of a held slot** (`VICTORY_TEXTURE_PRESSURE_SKIP=2`). When the card is full, a new
+  texture's copy is made without its one or two largest levels (a quarter to a sixteenth of the bytes, keeping at
+  least two levels and 64 texels on the short side) and shown at once: the right texture, a little soft, instead
+  of another texture or grey. A hard ceiling of 97 % of the budget still applies. When there is room again
+  (everything due was served, under 1,024 due, 384 MB under the line), these copies are made whole again, 32 a
+  pass, oldest first.
+- **New textures first** (`VICTORY_QUEUE_FRESH_FIRST=1`). The queue served every texture "looked at before"
+  first, including thousands that were already uploaded whole and only re-checked for a change. Textures never
+  shown now go before those re-checks.
+- **Residency priority** (`VICTORY_RESIDENCY_PRIORITY=1`). Render targets, depth, UAV textures and our card
+  buffers are marked high priority, so if Windows has to push something out of the card when the budget is
+  overshot, it pushes filled textures first, not the targets every frame needs.
+- **No hard ceiling and no pool gate.** Two switches from earlier builds and other forks,
+  `VICTORY_CARD_CEILING_PCT` and `VICTORY_POOL_GATE`, look like memory savers and are **left off**. Both starved
+  textures here: with the ceiling at 95 % there were 36 "no room, new textures wait" stretches against 2 without
+  it, and the pool gate refused new texture blocks outright, so the texture rate fell from 8.9 to 5.6 MB a frame.
+  That is where the purple markings, black roads and blank signs came from. A full card has to keep admitting
+  textures, smaller ones if need be.
+- **Static-sampler pipelines kept** (`VICTORY_LIBRARY_SAMPLER_ORDER=1`). About 1,200 of the title's pipelines use
+  static samplers. They bypassed the pipeline library and were compiled cold by the driver at every start (about
+  800 to 1,250 s of compile work per run, the longest 12 s), and the driver's own shader cache did not keep them either.
+  The static samplers are now made first, in a fixed order saved in the cache, so the library can keep those
+  pipelines. The first run lists them, the second stores them, from the third on they load (1,217 loaded, 13
+  pipelines made in the whole run, nothing waiting for a pipeline during play). This is not memory on the card, but the compile storm
+  is what kept vehicles and whole scenes undrawn on a busy machine.
+- **Resizable BAR buffers** (`VICTORY_WC_BAR=1`). With Resizable BAR on, title buffers no shader writes (and big
+  ones shaders do) live in card memory the CPU writes directly: no second copy in the PC's memory and no copy
+  pass for them. In our run it took the preparing thread from 47 to 35 ms a frame and the refresh check from 3.3
+  to 0.55 ms. The cost is card memory: card buffers the CPU maps (these and a few others) grew from 273 MB to
+  1,353 MB in a long run, which is worth capping (see the roadmap). The first version flickered (the ground "discoed", a head's vertices pulled to one point):
+  about 3,200 small buffers that shaders write were left on the card, and refreshes of the title's 64 KiB pages
+  wrote stale bytes over them. Small shader-written buffers now keep two sides. Without Resizable BAR the driver
+  reports no such memory and the switch does nothing.
+- **The title told its own use** (`VICTORY_XMEM_USED=title`, not in the launcher's default set yet: it changes
+  what the title decides, so it gets its own test). The title hears its own physical pages and commits, never
+  more than the process.
+- **Measuring it** (`VICTORY_TEXTURE_STATS=1`, the launcher's `-Stats`). Every 5 s, one log line with the card by
+  kind (filled textures, host textures, tiles, blocks and their free space, card copies, mapped buffers, the
+  rest), the shared memory by kind, the texture queue (due, oldest, waiting for memory), upload rates, how many
+  frames after the title's write a texture was first uploaded, slots showing another texture, and the pressure
+  copies (made, alive, regrown). The in-game stats box gets VRAM and SHARED lines.
 
-1. Download `victory.exe` from the
-   [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
-2. Put it into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, next to `game_scarlett_master.exe`.
-3. Double-click it. Windows may say the publisher is unknown (the file is not
-   signed): "More info", then "Run anyway".
+The result, build r21 against r20 in the same kind of driving: the texture queue peaked at **532 instead of
+9,185**, every texture was first uploaded within 16 frames of the title writing it, none was held back, slots
+showing another texture fell from about 1,700 to **87 a second**, and the shots look right (one blank overhead
+sign). The frame rate went up by about 1 fps at matched draws as a side effect.
 
-- The first start asks once whether to download NVIDIA's DLSS and frame
-  generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
-  and are not part of this program; say no and the game still runs, with its
-  own upscaling and no frame generation.
-- Nothing is written into your game folder: settings, saves, caches, logs and
-  NVIDIA's files are kept under `%LOCALAPPDATA%\victory`.
-- You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
-  GeForce RTX card with a recent driver. This repository and its releases
-  contain no game files.
+## Status and measured numbers
 
-**In the game**
+Boot, intro, menus, saves, the opening and the first night drive play through. Frame rates are what the
+title reaches in the Series S profile at 1080p output on the RTX 3070, driving in the city at 6,000 to 10,500
+draws a frame. Scenes are not the same from run to run, so differences under about 1 fps are noise.
 
-- **F1** brings up the settings menu (arrow keys pick and change, Enter does
-  it): DLSS, frame generation, frame rate cap and more.
-- **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
-  memory numbers).
+| Build | What changed | In game | Matched draws, frames per second |
+|---|---|---|---|
+| r16 | black intro fixed | 11.7 fps, preparing 48.8 ms | 7-9k: 11.6 |
+| r17 | static-sampler order, ReBAR buffers | 13.0 fps, preparing 40.2 ms | 6-7.5k: 14.4 (r16: 11.7) |
+| r18 | ReBAR flicker fix | 13.8 fps, preparing 37.3 ms | 6-7.5k: 12.6, 7.5-9k: 11.3, 9-10.5k: 10.6 |
+| r19 | the full CPU, GPU-sync and port set | 13.95 fps at 8,252 draws | 4.5-6k: 16.9, 7.5-9k: 13.1, 9-10.5k: 12.7 |
+| r20 | decal shader translation, no ceiling | 13.8 fps at 7,581 draws | 6-7.5k: 14.4, 7.5-9k: 12.7, 9-10.5k: 12.1 |
+| **r21** | **texture memory set** | **14.2 fps at 8,345 draws** | **6-7.5k: 15.4, 7.5-9k: 13.8, 9-10.5k: 13.2** |
 
-**Building it yourself instead**
+From r19 on, the card waits on us for only about 1.5 ms a frame (it was 14 ms): the title's graphics take about 45
+ms of card time, and the frame is bound by the CPU side, about 40 ms a frame in the thread that prepares and
+sends the title's work. Details, the frame-time breakdown and what did not help are in
+[docs/findings-2026-11.md](docs/findings-2026-11.md).
 
-Install [Rust](https://rustup.rs) and the
-[Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-with "Desktop development with C++", then in PowerShell:
+Tests: `victory-gpu` 656 pass with 2 failing (`indirect` tests that fail the same way on Kemerd's head),
+`victory-hle` passes. They need no game files.
 
-```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
-.\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
-```
+## Other fixes in this fork
 
-Put the path to **your** `game_scarlett_master.exe` in the last line. The
-first start builds the layer, which takes a few minutes.
+- **Crash at start with the parallel send thread** (`DXGI_ERROR_ACCESS_DENIED`, the card removed seconds after
+  the first frames). `Present` could reach the queue before the list that draws the back buffer, which the
+  separate send thread had not handed over yet. Present now waits for the send thread.
+- **Black intro and black world.** Two of the title's auto-exposure computes took just over a second to compile
+  once, went on the "slow" list for good, and were then made last, behind hundreds of other pipelines. Until they
+  were made, every dispatch was dropped, exposure stayed 0 and the world was black for 30 to 150 s. They and
+  four other late computes are now made at creation, on the screen lane, even with a cold cache.
+- **Decal shader translation** (`VICTORY_MASK_PHI_SAME`, `VICTORY_EXCHANGE_JOIN`). Waterfall loops whose lanes
+  all pick the same value collapse: the decal classification pass went from 148 barriers to 36, first-lane
+  exchanges from 4 barriers to 2. About 3 ms of card time a frame. A changed translation re-translates once
+  (about 100 s at the first start).
+- **GPU sync** (`VICTORY_SYNC_MERGE`). About 1,700 waits for idle a frame, the same with 4,200 or 8,500 draws: they
+  follow the frame's passes. Waits with nothing recorded between them are now one. It merges few today; the
+  counters say where the rest come from.
+- **CPU side:** dynamic waits, view slots taken early, releases on their own thread, wider thread pools, try-locks
+  on looks, label-first landing, a read-back worker, placed-copy order and reads, pipelines with colour targets
+  made before depth-only ones. Each is a switch with its measurement in a comment where the code reads it.
+- **Audio:** the XMA decoder thread runs at time-critical priority (`VICTORY_XMA_PRIORITY=0` for the old
+  behaviour), the emptiest ring is decoded first, the Opus buffer is reused, an `audio load` summary in the log,
+  and the phone-call DSP convolution (upstream pull request 3332) plays silence instead of failing on unusable
+  impulse responses.
+- **Light without ray tracing:** the ambient estimate caps lamps at 6x the frame's mean (`VICTORY_AMBIENT_LAMPS`)
+  and fills shade from the title's own sky light (`VICTORY_AMBIENT_SKY_FILL`).
+- **Ports with credit in the code:** from Kemerd and fxceless (buffers made ahead, prelude pool and allocator
+  trim, slot eviction, placed-view padding, ownerless view cap, let-go unstamp, texture pass cap, and crash fixes:
+  fence waits, a use-after-free in aliases, pipeline `catch_unwind`, a translator table of 256, array LOD, FSR
+  jitter), from the 7900 XTX fork (port guard, meter thread), foxhound (skip stalls), project-flamingo, and
+  upstream (release thread).
+- **Optional:** FSR 3 frame generation (`VICTORY_FSR_FG=1`, needs AMD's
+  `amd_fidelityfx_framegeneration_dx12.dll` from the FidelityFX SDK 2.x in `VICTORY_FSR_FG_DIR`; you fetch it,
+  it is not part of this repository), CCX thread placement (`VICTORY_CCX_PLACE`), an AVX2 refresh copy, a stats
+  file (`VICTORY_STATS=<file>`, one CSV row per second) and timed shots with the stats box burned in
+  (`VICTORY_SHOTS=<folder>`, `VICTORY_SHOTS_STATS=1`).
 
-Options, requirements in full and the details are under
-[How to run it](#how-to-run-it).
+## Known problems
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files **you** supply,
-tuned for **NVIDIA RTX** cards.
-
-> **This repository contains no game files, code or assets.** You need your
-> own legally obtained copy of the title. It is not affiliated with or endorsed
-> by the title's developer or publisher, nor by NVIDIA. See
-> [docs/asset-policy.md](docs/asset-policy.md).
-
-## Built from many projects, and from running every one of them
-
-This repository did not come from one place, and the base it stands on today
-is the end of a long comparison, not the start of the work. Over several weeks
-we built, ran and measured many projects on the same NVIDIA PC: Leonida,
-[Marvisak's VIctory](https://github.com/Marvisak/VIctory),
-[fxceless's fork](https://github.com/fxceless/victory-fork),
-[the 7900 XTX fork](https://github.com/avatarmanz/VIctory-7900XTX),
-[Belobug's](https://github.com/Belobug/VIctory-Belobug-AMD),
-[DexNom's](https://github.com/DexNom/VIctory),
-[CGBJ's cool_fox](https://github.com/codec-d/cool_fox), Kelvaroq's, Neptune,
-xcl (another layer for the same title) and then
-[foxhound](https://github.com/readmet3xt-lab/foxhound). On each we found what
-stopped it on an RTX card, fixed or worked around it, measured the result, and
-carried what we learned to the next. Every pull request sent here was built
-and run on the same card before it was merged. No single project got here
-alone, and choosing the base that runs best was only one result of that work.
-
-### What this fork brings
-
-Not one fix but a long line of them: days of work, much of it around the clock,
-across every one of those codebases, more than 300 measured runs on the same
-RTX PC, and each fault chased towards its cause before the next build. In rendering, in
-speed, in the picture and in simply being able to play it:
-
-**Rendering fixes**
-
-- **Draws no longer skipped on NVIDIA.** NVIDIA caps the view heap below what
-  the title asks for; thousands of draws a frame were dropped, the screen
-  rarely updated and the character jumped from place to place. The pool of
-  descriptor slots was reworked until almost none were.
-- **Menus, loading screens and subtitles on Series S**, black until then (the
-  interface plane laid over the game), and **faces that move** (their network
-  carried through as integers): ported from fxceless's pull requests 1189 and
-  927 and made to work on this card.
-- **The intro video without flicker**: its frames came out of order.
-- **Black blobs gone**: a single bad number from a shader, spread by blur and
-  the upscaler into patches on faces and in the air, is caught where it is
-  written.
-- **White, hazy rooms explained and tamed**: the title's ray tracing was
-  running with its structure builder off, so every ray missed. Which passes
-  can be left out without filling the picture with rainbow glitter was worked
-  out pass by pass.
-- **The ray-tracing structure builder running on NVIDIA**, on CGBJ's renderer:
-  the draws dropped for it went from thousands a frame to one.
-- **White-outs with black holes further into the game** followed up in frames
-  captured in play: thousands of draws a frame were being dropped there for
-  that same missing structure.
-
-**Speed**
-
-- **Memory compares moved to the card**: 11 to about 22 frames a second on the
-  base of the time.
-- **Settings measured, not guessed**: one switch at a time, on the same scene,
-  run after run.
-- **The base itself chosen by measurement**: the same rooms went from 15-17
-  frames a second to 26-30, at a higher resolution.
-- **The 30 frames a second were the title's own frame interval**, not the
-  layer's limit: found, and lifted.
-
-**Picture and frames**
-
-- **DLSS in place of the title's upscaler**, with its model and mode to choose.
-- **DLSS frame generation with up to six frames shown for each one rendered**,
-  switched and changed while playing, without a restart (foxhound's is 2x, set
-  at the start). By Streamline's own count it shows exactly 2, 4 and 6.
-- **Why frame generation showed nothing on a full 12 GB card**, found and
-  fixed: the card's memory is now shared out so that it has room.
-- **The frame rate at the top left of the picture**: frames rendered a second
-  and, with frame generation, frames shown (`FPS: 28.4  FG: 170.4`).
-
-**Playing it**
-
-- **The F1 settings menu**, in every build: DLSS, frame generation, frame rate
-  cap, console profile, picture size, the light estimates and the main speed
-  switches, saved to `victory-settings.txt` and applied at the next start
-  ("SAVE AND RESTART NOW" does that for you; lines marked LIVE change at once).
-- **The F3 stats panel**, in every build: frame rate and frame time, frames
-  shown with frame generation, draws, how busy the GPU and the submitting
-  thread are, copies, RAM and VRAM. The menu switches it too.
-- **Open water without dark blocks.** Two of the title's water light programs
-  run on 32-lane cards only in a form that left whole tiles of the sea dark
-  (around boats, along shores, under bridges) and cost about 15 ms of the
-  card a frame. They are left out there: no blocks and 30 fps instead of 25
-  on the first boat ride (RTX 5070), with water that is darker and bluer.
-  WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
-- **One command to play**: the launcher builds the layer the first time and
-  applies what the menu saved.
-- **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
-  70 MB, taken out of NVIDIA's 263 MB release without downloading the rest.
-  NVIDIA's licence does not let a repository carry them, so they come from
-  NVIDIA.
-
-**Tested, not assumed**
-
-- Every pull request sent here was read line by line and, where it touched the
-  game, built and run on this card before it was merged: ten so far.
-
-Where each of these is today: this fork's own code in this tree is the F1
-menu, the stats panel in every build, the water light switch, frame
-generation from 2x to 6x with its live switching and memory handling, the
-lifted frame rate cap, the frame rate line, the launcher and the NVIDIA file
-fetcher. The foxhound line carries the descriptor slots, the
-compares on the card, the interface plane and the face network in its own
-form. The black-blob scrub, the graphics card picker and the ray-tracing
-builder path are in this repository's history, and come over as this base
-turns out to need them.
-
-### The base since 2026-11-26: foxhound
-
-On 2026-11-26 this fork moved onto
-[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)
-(`02fc18a`, GPL-3.0-or-later). On the same PC it ran the same rooms at close to
-twice the frame rate of what this fork had, at a higher resolution, so its
-tree is now this one's, with its history kept, and this fork's own additions
-are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-foxhound.md](docs/README-foxhound.md); its measurements are in
-[docs/findings.md](docs/findings.md).
-
-What foxhound brings:
-
-- the Series X profile at a native 2560x1440;
-- DLSS Super Resolution and DLSS Frame Generation through NVIDIA Streamline,
-  loaded when the game runs (nothing of NVIDIA's is needed to build);
-- an estimate of indirect light and of reflections in place of the title's ray
-  tracing, and fewer stalls at scene cuts.
-
-What this fork has on top of it is under
-[What this fork brings](#what-this-fork-brings) above.
-
-## Where it stands
-
-Tested on one PC: Windows 11, Ryzen 7 9800X3D, 64 GB RAM, **GeForce RTX 5070
-12 GB**; the title's Xbox Series build v1.0.2.1, Series X profile, 2560x1440
-output, DLSS Quality. Frame rates are the layer's own count, in the opening
-rooms.
-
-| | |
-|---|---|
-| Opening rooms | mostly 26-30 frames a second rendered (33-38 ms a frame) |
-| Frame generation | 2x to 6x on top of that: by Streamline's own count, exactly 2, 4 and 6 frames shown for each one rendered |
-| Device losses, crashes | none in the measured runs |
-| Before this base (Series S, 720p to 1080p by DLSS) | 15-17 frames a second in the same rooms |
-
-foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
-
-What is known to be wrong:
-
-- **No ray tracing.** The title's own is off (`VICTORY_BVH_BUILDER=1`, or the
-  menu's RAY TRACING, turns it on: slow and with a broken picture on this
-  base). An estimate stands in for indirect light and reflections.
-- **Frame generation needs room in the card's memory.** The layer fills the
-  card with textures up to its budget; with frame generation on from the start
-  the launcher holds a fifth of the budget back (a little less while it is only
-  ready), so a few more textures can come late. Switched on from the menu on a
-  full 12 GB card it can still say that memory is past the budget; it then
-  runs, perhaps unevenly.
-- **Frames are only generated while the game's window has the focus**, and
-  about a second passes after a change before they come.
-- **The first run of every new build stutters** while the driver compiles
-  pipelines (foxhound's README, *Warming up*, says how to make them ahead).
-- **32:9 (-Res wide, VICTORY_DISPLAY_WIDE) has not been run on the title.** It
-  is written (the image is patched for the wide output, the interface composite
-  is placed in the middle, DLSS and frame generation take the wide sizes from
-  the title) and compiled, not seen. What a first run has to show is listed in
-  docs/dlss.md's 32:9 notes. If the world looks stretched, the title kept a
-  16:9 camera: try VICTORY_ASPECT=5120x1440 with it (it widens projections in
-  our copy only, so the title's own culling stays narrow).
-- "SAVE AND RESTART NOW" can leave the old game's process behind without a
-  window; it goes when the PC restarts.
-- What foxhound lists as wrong (the heat-haze pass left out, hitches in
-  cutscenes) applies here too.
+- **Lime vehicles.** Now and then a car's paint comes out lime green (body, window frames, rims), with correct
+  shading, lights and number plate. The vehicle is drawn; the paint shader reads a wrong input. The NVIDIA view
+  heap cap above is the leading lead (a material index in the band that reads another draw's view). Not fixed.
+- **Dark shade.** The title lights shade with ray-traced bounce light, which does not run here (no structure
+  builder). Our estimate fills some of it; shade under trees and porches still looks too dark, most in daylight.
+- **Purple decals and markings.** Mostly the texture starvation above, much better since r21. Some remain, and
+  now and then a blank overhead sign.
+- **Over-bright lamps at night.** Without bounce light at night, exposure goes to its maximum and lamps clip; the
+  lamp cap helps but does not cure it.
+- **CPU-bound.** The thread that prepares and sends the title's work takes about 40 ms a frame; the card waits
+  only 1.5 ms. More frames now need less CPU work per submission, not a faster card.
+- **The view heap cap** (1,000,000 slots on NVIDIA against the title's 1,245,184), see above.
+- The first start after a translator change re-translates every shader (about 100 s), and the first two starts
+  after a cache wipe compile the static-sampler pipelines.
 
 ## How to run it
 
-You need Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an
-SSD, an NVIDIA GeForce RTX card with a recent driver (RTX 40 or later for frame
-generation, with hardware-accelerated GPU scheduling on; more than 2x needs an
-RTX 50), [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio
-Build Tools with "Desktop development with C++", and **your own dump** of the
-title's Xbox Series build v1.0.2.1 (the folder with
-`game_scarlett_master.exe`).
+**You need:** Windows 10 or 11, 32 GB of RAM or more, an SSD, an
+NVIDIA GeForce RTX card with a recent driver (8 GB is the target; more works), Resizable BAR on if your board has
+it (optional), and **your own dump** of the title's Xbox Series build v1.0.2.1 with `game_scarlett_master.exe` in
+its folder. No game files come with this repository.
+
+**1. Build it.** Install [Rust](https://rustup.rs) and the
+[Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development
+with C++", then in PowerShell:
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
-copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
-.\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
-scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+git clone <this repository's URL> VIctory-8GB
+cd VIctory-8GB
+cargo build --release -p victory
 ```
 
-The first start builds the layer (a few minutes). `Get-NVIDIA-DLSS.cmd` gets
-NVIDIA's files from
-[NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline) into
-`nvidia-sdk\` (git-ignored). They are NVIDIA's, under NVIDIA's licences, which
-are saved beside them; this repository does not carry them and may not. Nothing
-is downloaded unless you run that file; `VICTORY_STREAMLINE_DIR` names another
-folder if you have the Streamline SDK already.
+The launcher also builds it by itself the first time, if `target\release\victory.exe` is missing.
 
-`scripts\play-nvidia.ps1` is `scripts\play-foxhound.ps1` under the name this
-fork has always had; its options:
+**2. Start it.** Either double-click `PLAY-8GB.cmd` (it asks once for the path of your
+`game_scarlett_master.exe` and remembers it in `play-8gb-exe.txt`), or in PowerShell:
 
-| Option | What |
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\play-8gb.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+```
+
+Put the path to **your** `game_scarlett_master.exe` there. Run it from a normal window, not as administrator.
+The first start translates every shader and makes the pipelines (several minutes, and stutter until it is done);
+the second start stores the static-sampler pipelines; from the third on they load.
+
+Options of `scripts\play-8gb.ps1`:
+
+| Option | What it does |
 |---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
-| `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
-| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
-| `-Fps 60` | a frame rate cap (30 is the title's own) |
-| `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
-| `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-Res wide` | Series X at 5120x1440 (32:9): the title's own camera, culling and motion vectors made for the wide picture, the interface kept 16:9 in the middle; another wide size: `-Res 1440 -More @{VICTORY_DISPLAY_WIDE='3440x1440'}` |
-| `-NoFrameGenReady` | frame generation only with `-FrameGen` (it is otherwise made ready at every start, so the menu can switch it) |
-| `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-More @{VICTORY_X='1'}` | add or override any switch |
+| `-Res 1080` (default) | window and the title's output at 1920x1080. `1440`: 2560x1440 (not tested on this fork). `keep`: what the title's settings say |
+| `-Fps 30` | frames begin every 1/30 s (the title's own rate). Default 1000: no cap |
+| `-NoRebar` | leaves out the Resizable BAR buffers (`VICTORY_WC_BAR`) |
+| `-Stats` | the 5 s texture and memory line and the card meter in the log |
+| `-TitleSettings keep` | leaves the title's settings.xml alone (by default the launcher applies the detail below and puts it back after the run) |
+| `-SeriesX` | Series X profile (2560x1440 inside): needs far more than 8 GB, not recommended |
+| `-Build diag` | the diagnostics build (slower) |
+| `-More @{VICTORY_XMEM_USED='title'}` | adds or overrides any switch; `''` unsets one |
 
-The first wide start patches and writes its own copy of the image
-(`images\native-1440p-5120x1440-...`), like the other pictures.
+The launcher also sets the title's own detail in its `settings.xml` (written by the title on its first run, under
+`%LOCALAPPDATA%\victory\data`) for the run: level-of-detail distance 0.7, small objects culled from 3 px, grass
+0.5, interface at 1920x1080, and the output size from `-Res`. `scripts\title-settings.ps1` reads and changes that
+file by hand (`-Get lodScale`, `-Set name=value`, `-Restore`).
 
-What the F1 menu saved (`victory-settings.txt`) goes over these at every start;
-delete that file to go back to them. Full screen: start the game, then run
-`.\scripts\fullscreen.ps1` in another window. Logs go to
-`%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`.
+**Where things go:** each run's log in `%LOCALAPPDATA%\victory\logs`; the title's saves and settings in
+`%LOCALAPPDATA%\victory\data`; shader and pipeline caches in `%LOCALAPPDATA%\victory\cache`. Nothing is written
+into your game folder. To move them, copy `victory.example.toml` to `victory.toml` (git-ignored) and set the
+paths, or set `VICTORY_DATA_DIR` / `VICTORY_CACHE_DIR`.
 
-## How it works, and the findings
+**Without the launcher**, the plain upstream way works too: set the `VICTORY_*` switches you want in the window,
+then
 
-- [docs/README-foxhound.md](docs/README-foxhound.md): foxhound's own README
-  (set-up by hand, warming up, its switches).
-- [docs/architecture.md](docs/architecture.md): the layer's parts.
-- [docs/findings.md](docs/findings.md): measurements behind the choices.
-- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
-  and the light estimate.
-- [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
-  repository.
+```powershell
+target\release\victory.exe run 'D:\MyDump\game_scarlett_master.exe' --console series-s --execute
+```
+
+Kemerd's launchers (`PLAY.cmd`, `scripts\play-nvidia.ps1`) are still here and still work; they use the
+settings of the 12 GB and larger cards they were made for.
+
+## The switches of the low-memory set
+
+`scripts\play-8gb.ps1` sets about a hundred switches; this is what they amount to. The base set (the line all
+forks of trustno1-coder/VIctory-NVIDIA start from) and Kemerd's fast set (parallel submission, pipelines from the
+title's pieces, streaming and staging cuts) are taken as they are and listed in the script. On top of them:
+
+| Switch | Value | What it does here |
+|---|---|---|
+| `VICTORY_TEXTURE_PRESSURE_SKIP` | 2 | full card: a smaller copy of the new texture instead of holding its slot |
+| `VICTORY_QUEUE_FRESH_FIRST` | 1 | textures never shown before re-checks |
+| `VICTORY_RESIDENCY_PRIORITY` | 1 | targets and card buffers high priority, so filled textures are demoted first |
+| `VICTORY_CARD_ROOM_FOR_TARGETS_MB` | 1536 | card memory kept for the title's render targets |
+| `VICTORY_WC_BAR` | 1 | Resizable BAR buffers in card memory the CPU writes |
+| `VICTORY_LIBRARY_SAMPLER_ORDER` | 1 | static samplers in a saved order, so ~1,200 pipelines stay in the library |
+| `VICTORY_PIPELINE_SAMPLER_TABLE` | 1 | immediate samplers as a sampler table (Kemerd) |
+| `VICTORY_SCRATCH_EVICT` | 1 | under host memory pressure, scratch chunks of other sizes go first |
+| `VICTORY_ALLOCATOR_TRIM` | 1 | idle command allocators trimmed |
+| `VICTORY_BUFFERS_AHEAD` / `_CARD` | 4096 / 256 | 64 KiB buffers made ahead, 256 of them on the card |
+| `VICTORY_PAGE_WRITES` | 1 | writes the guards do not see open the copies under them |
+| `VICTORY_DMA_REFRESH` | 1 | refreshes of card copies moved by the card, not the CPU |
+| `VICTORY_SYNC_MERGE` | 1 | title waits with nothing between them recorded as one |
+| `VICTORY_MASK_PHI_SAME`, `VICTORY_EXCHANGE_JOIN` | 1 | the decal shader translation fix |
+| `VICTORY_LEGACY_MUL_EXACT`, `VICTORY_MINMAX_EXACT`, `VICTORY_SHADER_OPT` | 1, 1, 127 | exact maths and the optimiser's full set in the translator |
+| `VICTORY_ACTIVATE_RAYS` | 1 | the screen probes' ray activation runs: fewer stale, violet probes |
+| `VICTORY_AMBIENT_LAMPS` / `_SKY_FILL` | 6 / 0.5 | lamp cap and shade fill of the light estimate |
+| `VICTORY_PIPELINE_COLOUR_FIRST` | 1 | G-buffer pipelines made before depth-only ones |
+| `VICTORY_CARD_AWAKE` | 0 | no keep-awake loop between submissions |
+| `VICTORY_CARD_STEPS_LEAN`, `VICTORY_REFRESH_FAST`, `VICTORY_PORT_GUARD`, `VICTORY_METER_THREAD` | 1 | cheaper card steps, AVX2 refresh copy, guard lock, meters off the submitting thread |
+| `VICTORY_RELAY_LABELS_FIRST`, `VICTORY_TEXBACK_WORKER`, `VICTORY_TEXBACK_COVERED`, `VICTORY_JOIN_SPIN_US` | 1, 1, 1, 100 | landing and read-back cuts |
+| `VICTORY_PLACED_ORDER`, `VICTORY_PLACED_READS`, `VICTORY_FILL_TITLE`, `VICTORY_LOOK_TRY_LOCK` | 1 | fewer refused submissions and lock waits |
+| `VICTORY_DYNAMIC_WAIT`, `VICTORY_SLOTS_EARLY`, `VICTORY_RELEASE_THREAD`, `VICTORY_WIDE_THREADS`, `VICTORY_PASSES_HOT` | 1, 1, 1, 8, 1 | CPU-side waits, view slots and thread pools |
+| `VICTORY_FRAME_INTERVAL_US` | 1000 | no frame cap (`-Fps`) |
+| `VICTORY_DISPLAY_MODE` | 1920x1080 | the window size (`-Res`) |
+
+Left out on purpose: `VICTORY_CARD_CEILING_PCT` and `VICTORY_POOL_GATE` (they starve textures, see above), and
+the diagnostics our own test runs used (livery probe, barrier-group logging, stats file, shots).
+
+## Roadmap
+
+In the order we expect the most from them on 8 GB:
+
+1. **GPU read marks per heap slot.** The layer has no idea which of the textures the title keeps views of are
+   read this frame, so it uploads and keeps all of them (upstream measured 12,000 to 16,000 such slots, 8.4 to 8.9
+   GB of console bytes). Translated image reads would set a bit per heap index read (the design of upstream
+   VIctory 52d14b10, to be written anew for this translator). Then: upload and refresh only what was read, and
+   **evict by use stamp** (least recently used above about 88 % of the budget, down to 85 %, as upstream
+   69d1e8e7) instead of only what no view names.
+2. **Shrink copies when the title drops detail.** When the title streams detail out (a view asking for fewer
+   levels), we still keep the larger copy. Replace those with smaller ones, so we hold what the title holds.
+3. **Smaller copies of idle textures under pressure**, once "idle" is known from 1.
+4. **Our own card memory:** cap the card copies of title buffers and the Resizable BAR set (1.35 GB in a long run),
+   and size the targets reserve from measured targets (1.1 to 1.4 GB).
+5. **Our own host sides:** drop the system-memory side of card copies the card refreshes by DMA, and carve staging
+   out of big upload buffers, so host-memory pressure stops slowing prefetch.
+6. **Fragmentation:** 250 to 930 MB free inside texture blocks; defragment on the copy queue or pool tiles for
+   large textures.
+7. **The view heap cap:** the probe and view map for NVIDIA's 1,000,000-slot limit (in progress, not in this
+   snapshot), and texture correctness ports from fxceless, upstream, RAZDA4A-XEN and VIcky (in progress).
+8. CPU side: the fixed cost of each submission (card-step planning about 13 ms a frame, list resets, wake-ups),
+   Opus decode off the title's audio thread.
+
+## Hardware tested
+
+| | |
+|---|---|
+| Card | NVIDIA GeForce RTX 3070, 8 GB (driver 621.40), Resizable BAR on (BAR1 8,192 MiB) |
+| Processor | AMD Ryzen 9 3900X (12 cores, 24 threads) |
+| Memory | 32 GB (4 x 8 GB, 3600) |
+| System | Windows 11, SSD |
+| Settings | Series S profile, 1920x1080 output, the title's own upscaler, no DLSS, no frame generation |
+
+Windows' budget for the card is 6.7 to 7.25 GB of the 8 GB. Reports from other 8 GB and smaller cards are welcome.
 
 ## Credits
 
-A tree of other people's work with a little on top; the history is kept.
+- [Marvisak/VIctory](https://github.com/Marvisak/VIctory) and all its contributors: the layer itself.
+- [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA): the NVIDIA line and its
+  base settings; ideas such as buffers made ahead.
+- [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT): the base of this fork (parallel
+  submission, pipelines from pieces, the sampler table) and many ports credited in the code.
+- [fxceless/victory-fork](https://github.com/fxceless/victory-fork): crash fixes, the livery and relay work, and
+  much of the measuring practice.
+- skornuta/victory-memory-stack: the slot eviction and allocator trim ideas (through Kemerd).
+- [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX): the port guard and meter thread.
+- [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound), JMAN730/project-flamingo,
+  [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), Vice-Tay and runkis: fixes and
+  ideas credited where the code uses them.
+- RAZDA4A-XEN and Xeltax/VIcky: texture correctness work we are porting (not in this snapshot yet).
+- FFmpeg's `wmaprodec` (LGPL-2.1-or-later), which the XMA decoder follows, as upstream credits.
 
-- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**,
-  **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**,
-  **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**,
-  **[DexNom/VIctory](https://github.com/DexNom/VIctory)**,
-  **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
-  and the others foxhound's README names.
-- Everyone who sent pull requests to this fork before the move; that work is
-  in the history, on the branch that was `main` until then.
-- NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
-  from a folder you supply.
-- Much of this fork's code was written with
-  [Claude Code](https://claude.com/claude-code).
+Much of this code was written with [Claude Code](https://claude.com/claude-code), and every build was run and
+measured on the card above before it was kept.
 
-## License
+## Licence
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
-that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, see [LICENSE](LICENSE), as VIctory. The BCPack format tables
+(`crates/victory-formats/src/bcpack-tables.bin`) are the one exception described in
+[docs/asset-policy.md](docs/asset-policy.md). See the note on `console_insn` below.
+
+**Licence note:** `crates/victory-loader/src/console_insn.rs` and `console_insn_decode.rs`, inherited from the
+fork line this one stands on, say they were ported from XCL, which is GPL-2.0-only and cannot be combined with a
+GPL-3.0-or-later program. They emulate the console CPU's AMD-only instructions on Intel processors (`clzero`,
+`monitorx`/`mwaitx`, `rdpru`, `clwb`, `extrq`/`insertq`). fxceless/victory-fork pull request 1057 proposes
+replacing them with VIctory's own emulation in `crash.rs`; until that is settled here, treat those two files as
+under review.
