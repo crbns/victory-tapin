@@ -10,8 +10,11 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
+// Game data is what this limit keeps out; our own source files are allowed more: the shader
+// translator's lowering file (crates/victory-shader/src/emit/lower.rs) is about 640 KiB of Rust.
+// Source still has to pass every other check (no NUL bytes, no binary signatures, no long encoded runs).
 const MAX_FILE_SIZE: usize = 640 * 1024;
+const MAX_SOURCE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -155,11 +158,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
-        problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
-            content.len()
-        ));
+    let limit = if ext.as_deref() == Some("rs") { MAX_SOURCE_SIZE } else { MAX_FILE_SIZE };
+    if content.len() > limit {
+        problems.push(format!("{} bytes exceeds the {limit}-byte limit", content.len()));
     }
     for (magic, what) in FORBIDDEN_MAGIC {
         if content.starts_with(magic) {
