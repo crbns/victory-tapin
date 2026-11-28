@@ -4187,7 +4187,24 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{continues, join_ranges, textures_apart, touches};
+
+    /// (`VICTORY_RELAY_LABELS_FIRST`.) Texture read-backs land beside the
+    /// rest of a landing only if no byte of theirs is written by anything
+    /// else of it: a range that only touches another's end is apart, an
+    /// empty range of the others counts for nothing, and one overlap among
+    /// several is enough to keep them all in place.
+    #[test]
+    fn texture_read_backs_land_beside_only_apart_from_the_rest() {
+        let others = vec![(0x3000, 0x4000), (0x1000, 0x2000), (0x8000, 0x8000)];
+        assert!(textures_apart(others.clone(), &[]));
+        assert!(textures_apart(others.clone(), &[(0x2000, 0x3000), (0x4000, 0x5000)]));
+        assert!(textures_apart(others.clone(), &[(0x7000, 0x9000)]), "an empty range writes nothing");
+        assert!(!textures_apart(others.clone(), &[(0x2000, 0x3000), (0x3fff, 0x5000)]));
+        assert!(!textures_apart(others.clone(), &[(0x0, 0x10000)]));
+        assert!(!textures_apart(others, &[(0x1800, 0x1801)]));
+        assert!(textures_apart(Vec::new(), &[(0x1000, 0x2000)]));
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
@@ -4332,11 +4349,194 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
-    // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
+    read_back_textures(list);
+    read_back_buffers(list);
+}
+
+/// [`read_backs`], first part: textures shaders wrote that the title reads
+/// on the CPU ([`crate::texback`]). Takes the title-memory mapping lock
+/// (`crate::watch::title_memory_reading`), so it can stand while a title
+/// thread remaps memory.
+fn read_back_textures(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
+}
+
+/// With [`labels_first`]: the texture read-backs of `items`' flights,
+/// taken out of their lists (flight among the batch's flights, list,
+/// backs), to be landed on a
+/// thread of their own beside the fetch and merge, and put back after
+/// ([`TextureBacks::put_back`]); `None` if there are none, or if one of
+/// them overlaps title memory anything else of the batch writes (a
+/// declared buffer range, a small read-back): those land where they always
+/// did, so the order of writes to the same bytes stays the old one.
+struct TextureBacks(Vec<(usize, usize, Vec<crate::texback::Back>)>);
+
+// SAFETY: D3D12 objects are free-threaded; the read-back buffers were
+// written by lists the card has run, and nothing else touches them until
+// they are put back (only `land` reads them meanwhile).
+unsafe impl Send for TextureBacks {}
+unsafe impl Sync for TextureBacks {}
+
+impl TextureBacks {
+    fn take(items: &[Late]) -> Option<Self> {
+        // What else the batch writes into title memory.
+        let mut others: Vec<(usize, usize)> = Vec::new();
+        let mut any = false;
+        for item in items {
+            let Late::Run(flight) = item else { continue };
+            others.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+            // (Copies in the card's memory: their ranges are among those
+            // declared; named again in case a plan holds more.)
+            if let Some(card) = &flight.card {
+                others.extend(card.ranges.iter().map(|r| r.declared));
+            }
+            for &i in &flight.order {
+                let deferred = flight.lists[i].host().deferred();
+                any |=!deferred.texture_backs.is_empty();
+                others.extend(deferred.backs.iter().map(|(_, at, [row, rows, pitch])| {
+                    (*at, *at + rows.saturating_sub(1) * pitch + row)
+                }));
+            }
+        }
+        if !any {
+            return None;
+        }
+        // Every one checked before any is taken out.
+        let mut textures: Vec<(usize, usize)> = Vec::new();
+        for item in items {
+            let Late::Run(flight) = item else { continue };
+            for &i in &flight.order {
+                textures.extend(flight.lists[i].host().deferred().texture_backs.iter().map(crate::texback::Back::range));
+            }
+        }
+        if !textures_apart(others, &textures) {
+            return None;
+        }
+        let mut taken = Vec::new();
+        let flights = items.iter().filter_map(|l| match l {
+            Late::Run(flight) => Some(flight),
+            _ => None,
+        });
+        for (f, flight) in flights.enumerate() {
+            for &i in &flight.order {
+                let mut deferred = flight.lists[i].host().deferred();
+                if !deferred.texture_backs.is_empty() {
+                    taken.push((f, i, std::mem::take(&mut deferred.texture_backs)));
+                }
+            }
+        }
+        Some(Self(taken))
+    }
+
+    /// Lands them, in the order of the line.
+    fn land(&self) {
+        let _landing = crate::timeline::span("landing: texture read-backs, beside");
+        for (_, _, backs) in &self.0 {
+            for back in backs {
+                crate::texback::land(back);
+            }
+        }
+    }
+
+    /// Back into the lists they came from (kept as long as before: until
+    /// the list is reset); `flights`: each flight's lists, in the order
+    /// they were taken from.
+    fn put_back(self, flights: &[&[crate::list::Detached]]) {
+        for (f, i, backs) in self.0 {
+            flights[f][i].host().deferred().texture_backs = backs;
+        }
+    }
+}
+
+/// Whether title memory `textures` (address, end) shares no byte with
+/// `others`: then the texture read-backs may land beside the rest of a
+/// landing ([`TextureBacks::take`]), in any order against it.
+fn textures_apart(others: Vec<(usize, usize)>, textures: &[(usize, usize)]) -> bool {
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, others);
+    textures.iter().all(|&(at, end)| !touches(&joined, at, end))
+}
+
+/// The texture read-backs landed beside ([`TextureBacks`]), waited for and
+/// put back into `flights`' lists (each flight's lists, in the order of the
+/// batch). A panic on that thread goes on here, as it would have on this
+/// one.
+fn texture_backs_done(
+    beside: &mut Option<(std::sync::Arc<TextureBacks>, Option<std::thread::JoinHandle<()>>)>,
+    flights: &[&[crate::list::Detached]],
+) {
+    let Some((backs, handle)) = beside.take() else {
+        return;
+    };
+    if let Some(handle) = handle {
+        let _waiting = crate::timeline::span("landing: waiting for the texture read-backs beside");
+        if let Err(panic) = handle.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+    // (The thread's clone went with it.)
+    if let Ok(backs) = std::sync::Arc::try_unwrap(backs) {
+        backs.put_back(flights);
+    }
+}
+
+/// The order in which the relay ([`relay`]) tells the title a flight is
+/// done (`VICTORY_RELAY_LABELS_FIRST`; off by default).
+///
+/// Off (unset or `0`): as always. For each landed flight, in the line's
+/// order: its read-backs (textures, then small buffers), then our own
+/// bookkeeping ([`Host::card_done`], the card steps' list going back to
+/// its pool, the descriptor tables given back), and only then the
+/// bottom-of-pipe writes and fence signals behind it.
+///
+/// `1`: the title is told as soon as what it may read is in its memory.
+/// Its bottom-of-pipe writes and fence signals stand for "the card ran
+/// everything before this", and on the console that includes every byte
+/// those commands wrote into memory the CPU shares: buffers shaders wrote
+/// (fetched and merged before any of this, unchanged), the small
+/// read-backs, and the texture read-backs (`crate::texback`: the ocean's
+/// height and displacement maps, which the title's CPU code samples after
+/// such a wait). Those three stay ahead of the writes. What does not go
+/// into title memory moves behind them: `card_done` (counts, upload
+/// memory, compare lists back to a pool), the card steps' list, the
+/// descriptor tables (a later release only keeps slots in use a little
+/// longer), and `FINISHED`/[`bury`] (a later store only makes `retire`
+/// keep an object a little longer). None of it waits for the title, and it
+/// takes the same locks as before, none of them while another is held.
+/// And the texture read-backs, which stand whenever a title thread
+/// remaps memory (`texback::land` takes `title_memory_reading`; profile
+/// 2026-11-27: 14 ms a frame on the relay), are landed on a thread of
+/// their own from the start of the landing, beside the fetch and merge of
+/// buffers (disjoint title memory: checked, else they land as before), and
+/// waited for before the first write. The line (`written`, `settling`,
+/// [`LINE_LANDED`]) is updated at the end, as before: our own submissions
+/// that read memory the flights wrote still wait for all of it.
+///
+/// `2`: as `1`, but the texture read-backs are not waited for before the
+/// writes, only before the landing ends. shortcut: the title may see a
+/// flight's label before its ocean maps are in title memory, and read the
+/// maps of the landing before (or a mix of both), as it does already for a
+/// read that comes before the read-back (see `crate::texback`). Our own
+/// submissions still wait for them (the line is updated after).
+fn labels_first() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_RELAY_LABELS_FIRST").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if mode > 0 {
+            tracing::info!(mode, "the relay tells the title before its own bookkeeping (VICTORY_RELAY_LABELS_FIRST)");
+        }
+        mode
+    })
+}
+
+/// [`read_backs`], second part: the small read-backs of buffers.
+fn read_back_buffers(list: &HostList) {
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -5433,9 +5633,40 @@ impl Host {
     /// flights declared it); then every flight's ranges are done with;
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
-    /// is complete before the title is told anything.
+    /// is complete before the title is told anything. With
+    /// `VICTORY_RELAY_LABELS_FIRST` our bookkeeping of each flight comes
+    /// after the writes, and the texture read-backs land beside the rest
+    /// ([`labels_first`]).
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        let mode = labels_first();
+        // With `VICTORY_RELAY_LABELS_FIRST`: the texture read-backs land on
+        // a thread of their own from now on ([`labels_first`]). The card
+        // has run every flight of `items`, so their read-back buffers are
+        // written; nothing else of the batch writes the same title bytes
+        // (`TextureBacks::take`). That thread takes only the mapping lock
+        // (read side) and `texback`'s tickets, in that order, as
+        // `texback::land` always did; this thread holds neither when it
+        // waits for it.
+        let mut beside = None;
+        if mode > 0 {
+            if let Some(backs) = TextureBacks::take(&items) {
+                let backs = std::sync::Arc::new(backs);
+                let theirs = backs.clone();
+                let spawned =
+                    std::thread::Builder::new().name("victory-texback".into()).spawn(move || theirs.land());
+                let handle = match spawned {
+                    Ok(handle) => Some(handle),
+                    // No thread: here, now, before anything else lands.
+                    Err(_) => {
+                        backs.land();
+                        None
+                    }
+                };
+                beside = Some((backs, handle));
+            }
+        }
+        let textures_beside = beside.is_some();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -5495,12 +5726,29 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        let mut telling = std::time::Instant::now();
+        // `1`: every texture read-back is in title memory before the first
+        // write or signal ([`labels_first`]).
+        if mode == 1 {
+            let lists: Vec<&[crate::list::Detached]> = items
+                .iter()
+                .filter_map(|l| match l {
+                    Late::Run(flight) => Some(&flight.lists[..]),
+                    _ => None,
+                })
+                .collect();
+            texture_backs_done(&mut beside, &lists);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+        }
         let mut last = 0;
         let mut landed = Vec::new();
-        let mut telling = std::time::Instant::now();
+        // With `labels_first`: flights whose bookkeeping waits until the
+        // title has been told.
+        let mut later: Vec<Flight> = Vec::new();
+        let mut told = false;
         for item in items {
             telling = match item {
-                Late::Run(mut flight) => {
+                Late::Run(mut flight) if mode == 0 => {
                     last = flight.number;
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
@@ -5517,15 +5765,60 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
+                // ([`labels_first`].) What goes into title memory, in the
+                // line's order, ahead of the writes behind this flight: the
+                // small read-backs, and the texture read-backs unless they
+                // land beside (then they are in by now with `1`).
+                Late::Run(flight) => {
+                    last = flight.number;
+                    for &i in &flight.order {
+                        if !textures_beside {
+                            read_back_textures(flight.lists[i].host());
+                        }
+                        read_back_buffers(flight.lists[i].host());
+                    }
+                    later.push(flight);
+                    crate::land::spent(crate::land::stat::READ_BACKS, telling)
+                }
                 Late::Write(at, what, bytes) => {
                     what.write(at as *mut u8, bytes);
+                    told = true;
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
                     crate::fence::set(fence as crate::object::This, value);
+                    told = true;
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        // A queue in the line of what the title gave may stand at a value
+        // written just now ([`crate::queue::value_wake`]).
+        if told && crate::queue::value_wake() {
+            crate::queue::line_moved();
+        }
+        // ([`labels_first`]) Our own bookkeeping, now that the title has
+        // been told; in the line's order, as before.
+        for mut flight in later {
+            if let Some(card) = flight.card {
+                self.card_done(card);
+            }
+            if let Some(own) = flight.own {
+                own.landed();
+            }
+            for detached in &mut flight.lists {
+                detached.release_tables();
+            }
+            landed.push((flight.lists, flight.order));
+        }
+        // `2`: the texture read-backs are waited for only now, before the
+        // line says the flights have landed.
+        if beside.is_some() {
+            let lists: Vec<&[crate::list::Detached]> = landed.iter().map(|(lists, _)| &lists[..]).collect();
+            texture_backs_done(&mut beside, &lists);
+        }
+        if mode > 0 {
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
@@ -5985,6 +6278,7 @@ impl Host {
             // In the order given: what tells the title the card is done.
             let mut last = 0;
             let mut landed = Vec::new();
+            let mut told = false;
             for item in items {
                 match item {
                     Late::Run(mut flight) => {
@@ -6000,9 +6294,19 @@ impl Host {
                         }
                         landed.push((flight.lists, flight.order));
                     }
-                    Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Write(at, what, bytes) => {
+                        what.write(at as *mut u8, bytes);
+                        told = true;
+                    }
+                    Late::Signal(fence, value) => {
+                        crate::fence::set(fence as crate::object::This, value);
+                        told = true;
+                    }
                 }
+            }
+            // As in `relay_land`.
+            if told && crate::queue::value_wake() {
+                crate::queue::line_moved();
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);

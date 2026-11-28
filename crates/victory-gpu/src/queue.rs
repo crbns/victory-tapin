@@ -453,10 +453,34 @@ pub(crate) fn line_on() -> bool {
     behind::on()
 }
 
-/// Lists in the line may have been translated ([`crate::list::thin`]).
+/// Lists in the line may have been translated ([`crate::list::thin`]), or
+/// a value a queue in it stands at written ([`value_wake`]).
 #[cfg(windows)]
 pub(crate) fn line_moved() {
     behind::wake();
+}
+
+/// Whether the line ([`behind`]) is told when a flight's bottom-of-pipe
+/// writes and fence signals are done (`VICTORY_VALUE_WAKE=1`; off by
+/// default), so that a queue standing at one of those values goes on at
+/// once instead of at the line's next look, up to a millisecond later
+/// (profile 2026-11-27: 23.6 value waits a frame, 2.9 ms a frame of the
+/// submitting thread's idle time ended by that timeout). Values the
+/// title's own threads write are still found by the timed look
+/// (`VICTORY_VALUE_POLL_US`, [`behind`]). Being told is only a count
+/// raised under the line's lock, which no thread holds while it works, so
+/// it cannot be lost (the line looks again if it was raised meanwhile) and
+/// it waits for nothing.
+#[cfg(windows)]
+pub(crate) fn value_wake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_VALUE_WAKE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the line is told when flights' values are written (VICTORY_VALUE_WAKE)");
+        }
+        on
+    })
 }
 
 /// This thread does work the line waits for: it does not wait for the line.

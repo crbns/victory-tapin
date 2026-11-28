@@ -3854,6 +3854,8 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.drop_reason = "a stage of the ray-tracing structure builder, which is off";
+            self.note_drop_why("dispatch, ");
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -3867,6 +3869,8 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.drop_reason = "no host pipeline";
+            self.note_drop_why("dispatch, ");
             self.note_unbuilt("dispatch", [x, y, z]);
             #[cfg(feature = "diagnostics")]
             {
@@ -3881,8 +3885,13 @@ impl State {
         }
         self.pass_at(list, Some(p), true);
         let timed = timed.map(|began| crate::memory::builder_time(0, began));
+        self.drop_reason = "";
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            if self.drop_reason.is_empty() {
+                self.drop_reason = "bind";
+            }
+            self.note_drop_why("dispatch, ");
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4478,7 +4487,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            self.note_drop_why(true);
+            self.note_drop_why("mesh, ");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4978,7 +4987,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            self.note_drop_why(false);
+            self.note_drop_why("");
             self.note_unbuilt("draw", [vertices, instances, 1]);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -5013,7 +5022,7 @@ impl State {
     /// with its shaders, the state of its host pipeline, and the targets the
     /// draw had (count, the first one's size and format, depth or not).
     /// [`log_drop_why`] prints the most dropped every five seconds.
-    fn note_drop_why(&self, mesh: bool) {
+    fn note_drop_why(&self, kind: &str) {
         if !drop_why() {
             return;
         }
@@ -5033,8 +5042,7 @@ impl State {
             format!("{}x{} {:?}", d.Width, d.Height, d.Format)
         });
         let text = format!(
-            "{}{why}: {}; {} targets{}{}",
-            if mesh { "mesh, " } else { "" },
+            "{kind}{why}: {}; {} targets{}{}",
             crate::pipeline::drop_text(self.pipeline as This),
             self.targets.len(),
             first.map(|f| format!(" (first {f})")).unwrap_or_default(),
@@ -5456,7 +5464,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            self.note_drop_why(false);
+            self.note_drop_why("");
             self.note_unbuilt("indexed", [indices, instances, 1]);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);

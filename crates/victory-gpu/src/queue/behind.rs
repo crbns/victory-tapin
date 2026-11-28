@@ -274,8 +274,7 @@ impl<W: Work> Lane<W> {
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
-                        let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                        let (back, out) = self.work.wait_timeout(state, poll()).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {
                             break;
@@ -738,6 +737,17 @@ fn frames_most() -> usize {
     *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
 }
 
+/// How long the line sleeps, with entries in it none of which is free to
+/// run, before it looks again: one may stand at a value the title's CPU
+/// writes without a call of ours (`VICTORY_VALUE_POLL_US`, microseconds,
+/// 50 to 1000; 1000 unless set). Values our own thread writes for the
+/// flights it lands can tell the line instead (`VICTORY_VALUE_WAKE=1`,
+/// [`crate::queue::value_wake`]).
+fn poll() -> Duration {
+    static POLL: OnceLock<Duration> = OnceLock::new();
+    *POLL.get_or_init(|| Duration::from_micros(number("VICTORY_VALUE_POLL_US").map_or(1000, |us| us.clamp(50, 1000) as u64)))
+}
+
 fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
@@ -1114,6 +1124,36 @@ mod tests {
         look(&lane);
         assert!(MARKS.take().is_empty());
         assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
+    }
+
+    /// (`VICTORY_VALUE_WAKE`.) A wake after a value was written is not
+    /// lost: once the line has looked and found nothing free, a wake raises
+    /// what was asked over what was served, so the thread that serves looks
+    /// again at once instead of sleeping out its poll; and the look then
+    /// finds the value. An empty line is not woken.
+    #[test]
+    fn a_wake_after_a_value_is_written_has_the_line_look_again() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        lane.wake();
+        assert_eq!(lane.lock().asked, 0, "nothing in the line");
+        lane.push(1, [T::Wait(f, 3), T::Run("behind the value", log.clone())]);
+        look(&lane);
+        {
+            let mut state = lane.lock();
+            assert!(log.lock().unwrap().is_empty());
+            // As `serve` does after a look.
+            state.served = state.asked;
+        }
+        crate::fence::set(f as This, 3);
+        lane.wake();
+        {
+            let state = lane.lock();
+            assert!(state.asked > state.served, "the serving thread would not sleep");
+        }
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["behind the value"]);
     }
 
     fn fence() -> usize {
