@@ -410,7 +410,7 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 /// The texel of [`neutral`] as bytes red, green, blue, alpha: 0x80 in each
 /// channel unless `VICTORY_NEUTRAL_RGBA=RRGGBBAA` (8 hex digits) says
 /// otherwise. A diagnostic for the lime vehicles
-/// (`notes\lime-vehicles-20261127.md`): read as a vehicle decal mask, the
+/// (`docs/findings-2026-11.md`): read as a vehicle decal mask, the
 /// grey picks paint 8 (blue x 16) with full cover (red past 0.3) on every
 /// pixel; `00808000` (red 0) makes such a mask cover nothing.
 pub(crate) fn neutral_texel() -> [u8; 4] {

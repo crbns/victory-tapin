@@ -5,7 +5,7 @@
 //! copy were copied by the CPU into the copy's CPU side (upload memory),
 //! taken out of it again into memory of the submission's own
 //! (`VICTORY_SEND_OWN`), and copied by the card from there into the card
-//! side before the submission's lists. In run D (logs\20261127-015019) that
+//! side before the submission's lists. In one test run (2026-11-27) that
 //! was the submitting thread's biggest part: refreshes 23.5 ms a frame
 //! (median), bytes-bound at ~0.3 ms per MB, of which ~46 MB a frame went to
 //! copies in the card's memory, plus 4.7 ms taking the sends out of the CPU

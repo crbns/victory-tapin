@@ -1164,7 +1164,7 @@ pub(crate) fn slow(key: &str) -> bool {
 /// when its pipeline is made (or loaded from the library) in less than
 /// [`SLOW_MS`]; the list is saved without it at the next save.
 ///
-/// Why (notes\black-intro-20261127.md): a key went on the list for good
+/// Why (`docs/findings-2026-11.md`): a key went on the list for good
 /// after one cold compile of just over a second on busy workers (the
 /// title's auto-exposure computes 47d8c225abfcb246 and fdce2a0a9fb1521a,
 /// 1,037 and 1,841 ms on the first run after a re-translation), and stayed

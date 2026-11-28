@@ -76,7 +76,7 @@ pub(crate) struct Pending {
 /// go first). 1 puts every such pipeline ahead of the depth-only ones (the
 /// title's depth prepass and shadows); 3 only the G-buffer kinds.
 ///
-/// Why (notes\green-vehicles-20261127.md): with `--fox2-fast`
+/// Why (`docs/findings-2026-11.md`): with `--fox2-fast`
 /// (`VICTORY_PIPELINE_WAIT_BACKLOG=64`, `VICTORY_PIPELINE_WAIT_ONCE=1`) a draw
 /// whose pipeline is not made is dropped without a wait. In one line, first
 /// come first made, the depth prepass pipeline of a newly streamed object is
@@ -128,7 +128,7 @@ static COLOUR_FIRST: AtomicU64 = AtomicU64::new(0);
 /// in the line behind it. So that the line behind it is not starved, one of
 /// every [`FRONT_RUN`] + 1 takes goes to it while both have work.
 ///
-/// Why (notes\black-intro-20261127.md): the title's auto-exposure computes,
+/// Why (`docs/findings-2026-11.md`): the title's auto-exposure computes,
 /// queued at creation in the slow lane, went to the back of a requested line
 /// of hundreds at the world's first frame, and with
 /// `VICTORY_PIPELINE_WAIT_BACKLOG=64` every dispatch of them was dropped
@@ -292,8 +292,8 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     // structure builder; `VICTORY_ACTIVATE_RAYS=1` runs it. Kemerd 2be0a9f6
     // runs it by default (`=0` leaves it out there): a tester bisected that
     // leaving it out keeps the probes stale, with a magenta or violet cast on
-    // surfaces lit mostly by them, at no frame-rate gain (notes\
-    // upstream-review-20261127.md, item 3h). Kept off here for now so runs
+    // surfaces lit mostly by them, at no frame-rate gain (an
+    // upstream review of 2026-11-27). Kept off here for now so runs
     // stay comparable with the last baseline.
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
@@ -319,7 +319,7 @@ const SCENE_INPUT: [&str; 12] = [
     "369cbe906ea72764",
     // The title's auto-exposure (luminance downsample, then the exposure
     // value): dropped while queued, the world draws black until made
-    // (2026-11-27, notes\black-intro-20261127.md). And four other computes
+    // (2026-11-27, `docs/findings-2026-11.md`). And four other computes
     // the same notes found late in every run.
     "47d8c225abfcb246",
     "fdce2a0a9fb1521a",

@@ -261,7 +261,7 @@ fn most() -> f32 {
 /// slow mean (and never more than the fixed 20 it has without the switch).
 /// Unset or 0: only the fixed bound (as before).
 ///
-/// Why (notes\lights-fox2-20261127.md): the fixed bound of 20 is a daytime
+/// Why (`docs/findings-2026-11.md`): the fixed bound of 20 is a daytime
 /// number (the sky's light is 10 to 30). At night the lit ground is well
 /// under 1 and a lamp's bulb or a neon tube far over 20, so one of the 25
 /// places the keep reads in a cell that lands on a bulb makes that cell
@@ -276,7 +276,7 @@ fn lamps() -> f32 {
 }
 
 /// `VICTORY_AMBIENT_SKY_FILL=<k>[,<vis>]`: a fill for shade that scales with
-/// the sky, not with the screen (notes\shade-fill-20261127.md).
+/// the sky, not with the screen (`docs/findings-2026-11.md`).
 ///
 /// Why: shade was 0.6 to 1% of sunlit (p25/p95 of linear luma) where daylight
 /// shade is 10 to 25%, and a flat `constant:2` (run 20261127-192058) left it

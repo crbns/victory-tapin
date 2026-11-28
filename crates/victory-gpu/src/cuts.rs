@@ -1,5 +1,5 @@
 //! Cuts of fixed costs on the submitting thread and the relay (profile
-//! 2026-11-27, `notes\profile-20261127.md` run 2; `notes\submit-cuts-20261127.md`).
+//! 2026-11-27; see `docs/findings-2026-11.md`).
 //! Each is behind a switch of its own, off by default; with all of them off
 //! the code paths are the old ones (only the counters below are added).
 //!

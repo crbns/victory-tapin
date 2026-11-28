@@ -6,7 +6,7 @@
 //!
 //! Ported from fxceless/victory-fork de57b010 (`livery.rs`, there on unless
 //! `=0`; here off unless set), for the lime-green vehicles of our fox2 runs
-//! (`notes\lime-vehicles-20261127.md`). Changes: off by default, no per-shader
+//! (`docs/findings-2026-11.md`). Changes: off by default, no per-shader
 //! cache field in `Translated` (the decal test runs only in the probed
 //! frame), and `texture_slot_state` without the diagnostics feature.
 //!

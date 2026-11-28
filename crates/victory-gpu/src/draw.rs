@@ -1124,7 +1124,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// draws counted in [`DROPPED`] are also counted by why and by title
 /// pipeline ([`State::note_drop_why`]), and every five seconds the frame
 /// line is followed by the most dropped ([`log_drop_why`]). Asked for by the
-/// lime vehicles of fox2 (logs\20261127-163606: a lime car for 90 s with no
+/// lime vehicles of fox2 (one test run: a lime car for 90 s with no
 /// pipeline being made and about 100 draws a frame dropped): which pipeline,
 /// and whether it failed, is still being made, or did not bind. Costs one
 /// lock per dropped draw while on; nothing while off.
