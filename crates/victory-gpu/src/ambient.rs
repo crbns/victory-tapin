@@ -256,6 +256,25 @@ fn most() -> f32 {
     })
 }
 
+/// `VICTORY_AMBIENT_LAMPS=<multiple>`: in `keep`, no texel of what the
+/// surfaces send out counts for more than this multiple of the screen's
+/// slow mean (and never more than the fixed 20 it has without the switch).
+/// Unset or 0: only the fixed bound (as before).
+///
+/// Why (notes\lights-fox2-20261127.md): the fixed bound of 20 is a daytime
+/// number (the sky's light is 10 to 30). At night the lit ground is well
+/// under 1 and a lamp's bulb or a neon tube far over 20, so one of the 25
+/// places the keep reads in a cell that lands on a bulb makes that cell
+/// brighter than the lamp's whole pool, and the estimate lights the walls
+/// and ground around every lamp on screen with no occlusion: a second,
+/// broad light round each lamp, fed back frame after frame. A bound relative
+/// to the frame (4 to 8 are the values to try) leaves daytime as it is
+/// (the sunlit ground is near the mean) and takes the bulbs out at night.
+fn lamps() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_share(&std::env::var("VICTORY_AMBIENT_LAMPS").unwrap_or_default()))
+}
+
 /// A positive finite number, else 0.
 fn parse_share(set: &str) -> f32 {
     set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
@@ -297,6 +316,9 @@ cbuffer Set : register(b0) {
     // `VICTORY_AMBIENT_FLOOR` ([`lift`]): the estimate is no less than this
     // share of the screen's slow mean (0: no floor).
     float lift;
+    // `VICTORY_AMBIENT_LAMPS` ([`lamps`]): a texel the keep reads counts for
+    // no more than this multiple of the slow mean (0: the fixed 20 only).
+    float lamps;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -323,13 +345,17 @@ RWTexture2D<float3> radiance : register(u0);
 void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
+    // Lamps and glints count, but not for everything: 20, or with `lamps`
+    // that multiple of the slow mean (the last frames') if it is less.
+    float bound = 20.0;
+    float4 slow = cells[CELLS];
+    if (lamps > 0.0 && slow.a > 0.0) bound = clamp(lamps * dot(slow.rgb, LUMA), 1e-4, 20.0);
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
+        c /= max(1.0, dot(c, LUMA) / bound);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -813,6 +839,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 violet = ?violet(),
                 floor = lift(),
                 most = most(),
+                lamps = lamps(),
                 "a stand-in for the indirect light"
             );
         }
@@ -833,6 +860,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = violet().word().to_bits();
     words[13] = lift().to_bits();
+    words[14] = lamps().to_bits();
     let l = &list.list;
     let metered = crate::host::cardmeter::inside(list);
     // SAFETY: an open list with the heap of the views set; the title's
@@ -937,6 +965,20 @@ mod tests {
         assert!(SOURCE.contains("float lift;"));
         let at = |name: &str| SOURCE.find(name).unwrap();
         assert!(at("float violet;") < at("float lift;"));
+    }
+
+    /// `VICTORY_AMBIENT_LAMPS`: word 14, after the floor; still within the 16
+    /// root constants; the keep bounds by it only when it is set.
+    #[test]
+    fn lamps_setting() {
+        assert_eq!(parse_share("6"), 6.0);
+        assert_eq!(parse_share("0"), 0.0);
+        let at = |name: &str| SOURCE.find(name).unwrap();
+        assert!(at("float lift;") < at("float lamps;"));
+        assert!(at("float lamps;") < at("};"));
+        assert!(SOURCE.contains("num32BitConstants=16"));
+        assert!(SOURCE.contains("if (lamps > 0.0 && slow.a > 0.0)"));
+        assert!(SOURCE.contains("dot(c, LUMA) / bound"));
     }
 
     #[test]
