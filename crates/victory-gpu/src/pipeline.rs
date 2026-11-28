@@ -628,6 +628,31 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// As [`host_pipeline`], for a draw into render target and depth views of
+/// the formats `bound` (`VICTORY_TARGET_VARIANTS`, after fxceless a35c5573):
+/// if a bound view has another format than the title's pipeline declares for
+/// its slot (`host::formats_differ`), the host pipeline of the same shaders
+/// and state for the bound formats (`make::for_formats`; with the switch at
+/// 2 the title's own, counted). Off, or with formats that agree: one compare
+/// of nine words at most.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = &pipeline(this).host;
+    if make::target_variants() != 0 && p.formats != *bound && host::formats_differ(&p.formats, bound) {
+        return make::for_formats(p, bound);
+    }
+    make::ready(p)
+}
+
+/// Whether `VICTORY_TARGET_VARIANTS` is on (the bound formats are kept).
+#[cfg(windows)]
+pub(crate) fn target_variants() -> bool {
+    make::target_variants() != 0
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

@@ -407,7 +407,38 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
+/// The texel of [`neutral`] as bytes red, green, blue, alpha: 0x80 in each
+/// channel unless `VICTORY_NEUTRAL_RGBA=RRGGBBAA` (8 hex digits) says
+/// otherwise. A diagnostic for the lime vehicles
+/// (`notes\lime-vehicles-20261127.md`): read as a vehicle decal mask, the
+/// grey picks paint 8 (blue x 16) with full cover (red past 0.3) on every
+/// pixel; `00808000` (red 0) makes such a mask cover nothing.
+pub(crate) fn neutral_texel() -> [u8; 4] {
+    static TEXEL: std::sync::OnceLock<[u8; 4]> = std::sync::OnceLock::new();
+    *TEXEL.get_or_init(|| {
+        let asked = std::env::var("VICTORY_NEUTRAL_RGBA").ok().and_then(|v| {
+            let v = v.trim().trim_start_matches("0x");
+            (v.len() == 8).then(|| u32::from_str_radix(v, 16).ok()).flatten()
+        });
+        match asked {
+            Some(word) => {
+                let texel = word.to_be_bytes();
+                tracing::info!(
+                    red = texel[0],
+                    green = texel[1],
+                    blue = texel[2],
+                    alpha = texel[3],
+                    "the stand-in for textures not there yet is not the grey 0x80 (VICTORY_NEUTRAL_RGBA)"
+                );
+                texel
+            }
+            None => [0x80; 4],
+        }
+    })
+}
+
+/// A 1x1 gray texture, in the place of one that is not there yet
+/// ([`neutral_texel`]).
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
     TEXTURE
@@ -418,7 +449,10 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                let texel = neutral_texel();
+                for i in 0..256 {
+                    data.add(i).write(texel[i % 4]);
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -1001,6 +1035,27 @@ const COPIED_GRACE: u64 = 4;
 
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
+
+/// Whether a slot's table stamp ([`HostHeap::tabled`]: the frame a draw's
+/// table last showed it, plus one, in 31 bits; 0 never) is later than frame
+/// `cutoff`, seen from frame `frame`. A stamp without [`TABLED_READ`] counts
+/// too (a table showed the slot; whether the shader read it then is not
+/// known): the answer errs toward "used". For slot eviction
+/// (`crate::resource::slot_evict`; Kemerd 2be0a9f6, from
+/// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
+    let stamp = stamp & !TABLED_READ;
+    if stamp == 0 {
+        return false;
+    }
+    let mask = !TABLED_READ;
+    let now = (frame as u32).wrapping_add(1) & mask;
+    let cut = (cutoff as u32).wrapping_add(1) & mask;
+    // Ages back from now, in the stamps' 31 bits.
+    let age = now.wrapping_sub(stamp) & mask;
+    let limit = now.wrapping_sub(cut) & mask;
+    age < limit
+}
 
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
@@ -1937,6 +1992,12 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// For the line of `crate::host::wait_for_slots`: the fewest dynamic slots a
+/// view heap had free since the last line (`u32::MAX`: none was asked for),
+/// and how many that heap has in all (fxceless 52dfd12e).
+pub(crate) static DYNAMIC_LOW: [std::sync::atomic::AtomicU32; 2] =
+    [std::sync::atomic::AtomicU32::new(u32::MAX), std::sync::atomic::AtomicU32::new(0)];
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
@@ -2293,6 +2354,8 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
+            DYNAMIC_LOW[0].fetch_min(self.free.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
@@ -2306,7 +2369,9 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let free = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed).saturating_sub(n as u32);
+        DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
+        DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
@@ -3119,6 +3184,56 @@ impl HostHeap {
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped + late_flipped
+    }
+
+    /// For `crate::resource::slot_evict` (`VICTORY_SLOT_EVICT=1`; Kemerd
+    /// 2be0a9f6, from skornuta/victory-memory-stack 57fb136, GPL-3.0): every
+    /// slot (title or dynamic) showing one of the host textures `raws` (raw
+    /// pointers), as (index, raw, whether letting it go is safe, whether a
+    /// draw's table showed it after frame `cutoff`). Safe: a title slot a
+    /// draw read through a table lately, which that draw makes again by
+    /// itself ([`HostHeap::mirror_after`]). Slots only shaders pick by index
+    /// (nothing would make them again) and dynamic ones (a list not yet
+    /// reset) are not. The second answer is the slot's table stamp
+    /// ([`seen_since`]): a texture a draw reads through a table every frame
+    /// never asks for its host copy again, so its last use says nothing.
+    pub(crate) fn slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+    ) -> Vec<(u32, usize, bool, bool)> {
+        self.kept
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                // (A lock to a slot: see `kept`.)
+                let raw = {
+                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                };
+                raws.contains(&raw).then(|| {
+                    let i = i as u32;
+                    let ok = i < self.count && !self.sampler && self.tabled_lately(i, frame);
+                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
+                })
+            })
+            .collect()
+    }
+
+    /// Title slot `index` goes back to null at once, its host copy about to
+    /// be let go by `crate::resource::slot_evict`: as
+    /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
+    /// there and goes now. True if the slot was made.
+    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
+        let _made = self.made.lock(index);
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            return false;
+        }
+        // (A wait of `texture_slot_gone` begun for this slot is over.)
+        self.texture_slot_here(index);
+        self.unmake(index);
+        true
     }
 
     /// The memory of the texture title slot `index` views is there (again):
@@ -4087,9 +4202,65 @@ impl HostHeap {
         Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
     }
 
+    /// What host slot `index` shows against the title's record at `handle`,
+    /// in words and as a kind, for the livery probe (`crate::livery`, ported
+    /// from fxceless de57b010): "own" (made from that record), "stand-in"
+    /// (the 1x1 texture of [`neutral`]: a shader that picks the slot by index
+    /// reads [`neutral_texel`] in every texel), "null" (reads zeros), "other"
+    /// (made from another record: an earlier view of the same texture, or
+    /// another texture kept shown, `VICTORY_KEEP_SHOWN`), "none" (past the
+    /// heap). With the size, levels and format of the host texture shown.
+    pub(crate) fn slot_probe(&self, index: u32, handle: u64) -> (String, &'static str) {
+        let key = record_key(handle);
+        let Some(made) = self.made.get(index).filter(|_| index < self.count) else {
+            return ("past the host heap".into(), "none");
+        };
+        let kept = self.kept_in(index);
+        let texture = match &kept {
+            Some(shown) => {
+                // SAFETY: a live resource.
+                let d = unsafe { shown.GetDesc() };
+                format!("{}x{} levels {} f{}", d.Width, d.Height, d.MipLevels, d.Format.0)
+            }
+            None => "no texture".into(),
+        };
+        if made == 0 {
+            let is_neutral = match (&kept, neutral()) {
+                (Some(shown), Some(neutral)) => {
+                    windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(neutral)
+                }
+                _ => false,
+            };
+            return match (is_neutral, kept.is_some()) {
+                (true, _) => (format!("THE GREY STAND-IN {texture}"), "stand-in"),
+                (false, true) => (format!("not made from a record, shows {texture}"), "other"),
+                (false, false) => ("null".into(), "null"),
+            };
+        }
+        if made == key {
+            return (format!("its own view, {texture}"), "own");
+        }
+        let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
+        let levels = |v: &View| match v {
+            View::Placed(false, _, d) => format!("from level {} count {}", d[4], d[5] as i32),
+            View::Shader(_, Some(d)) => format!("from level {} count {}", d[4], d[5] as i32),
+            _ => String::new(),
+        };
+        match (view(made), view(key)) {
+            (Some(old), Some(new)) if same_placed_texture(&old, &new) => {
+                (format!("AN EARLIER VIEW OF THE SAME TEXTURE ({}), {texture}", levels(&old)), "other")
+            }
+            (Some(old), _) => {
+                let old: String = format!("{old:?}").chars().take(100).collect();
+                (format!("ANOTHER VIEW {old}, {texture}"), "other")
+            }
+            (None, _) => (format!("a view that is gone, {texture}"), "other"),
+        }
+    }
+
     /// What the queue of textures picked by index knows of title slot
-    /// `index` at `frame`, in a few words (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// `index` at `frame`, in a few words (diagnostics, and the livery
+    /// probe).
     pub(crate) fn texture_slot_state(&self, index: u32, frame: u64) -> String {
         let textures = self.queue(super::queue_site::OTHER);
         match textures.slots.get(&index) {

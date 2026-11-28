@@ -54,11 +54,146 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
     None
 }
 
+// The upload room reserved at the start and the failed search not repeated:
+// Kemerd e69e39c5 (with PR #88), ported.
+
+/// The size of a piece of [`POOL`].
+const POOL_PIECE: usize = 64 << 20;
+
+/// Address space reserved at the start ([`reserve_space`]), at the top of
+/// [4 GiB, 2^37): per piece of [`POOL_PIECE`] (one reservation each, so the
+/// write-watch askings do not walk all of it at once), its start and how
+/// much of it is handed out. On players' PCs that window was full by the
+/// first ray-traced frame, the first upload failed and the title threw
+/// "D3D12 XDXR Error: Failed to allocate upload buffer" (RTX 4090, 5080,
+/// 5090, 11-27).
+static POOL: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// The pieces reserved at the start: `VICTORY_UPLOAD_POOL_MB` / 64 (0, the
+/// default here: none, as before; Kemerd reserves 2,048 MB always). Address
+/// space only: nothing is committed until handed out.
+fn pool_pieces() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(8192) / 64
+    })
+}
+
+/// Reserves [`POOL`] ([`pool_pieces`]), once: at host creation, before the
+/// world's memory fills the window.
+pub(crate) fn reserve_space() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements, PAGE_READWRITE,
+        VirtualAlloc2,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let n = pool_pieces();
+        if n == 0 {
+            return;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..n {
+            let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: (1usize << 32) as *mut _,
+                HighestEndingAddress: ((1usize << 37) - 1) as *mut _,
+                Alignment: 0,
+            };
+            let mut parameter = MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // SAFETY: a fresh reservation; the parameter points at
+            // `requirements`, which outlives the call.
+            let at = unsafe {
+                VirtualAlloc2(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    POOL_PIECE,
+                    MEM_RESERVE | MEM_WRITE_WATCH | MEM_TOP_DOWN,
+                    PAGE_READWRITE,
+                    &mut parameter,
+                    1,
+                )
+            } as usize;
+            if at == 0 {
+                break;
+            }
+            pool.push((at, 0));
+        }
+        let lowest = pool.iter().map(|p| p.0).min().unwrap_or(0);
+        tracing::info!(
+            pieces = pool.len(),
+            lowest = format_args!("{lowest:#x}"),
+            "address space for lists' uploads reserved at the start (VICTORY_UPLOAD_POOL_MB)"
+        );
+    });
+}
+
+/// `len` bytes of [`POOL`] committed, from the first piece with room.
+fn from_pool(len: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+    if pool_pieces() == 0 {
+        return None;
+    }
+    let len = len.div_ceil(BLOCK) * BLOCK;
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, used) = pool.iter_mut().find(|(_, used)| POOL_PIECE - *used >= len)?;
+    let want = *start + *used;
+    // SAFETY: committing pages of our own reservation, none handed out before.
+    let at = unsafe { VirtualAlloc(want as *const _, len, MEM_COMMIT, PAGE_READWRITE) } as usize;
+    (at == want).then(|| {
+        *used += len;
+        at
+    })
+}
+
 /// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
 /// address reaches, `MEMORY_PAGES`), write-watched as the title's own
-/// pools are (copies then take only written pages).
+/// pools are (copies then take only written pages). From [`POOL`] first,
+/// if one was reserved. A search of a full window takes long in the
+/// kernel: after one failed, none is made for a second (Kemerd e69e39c5,
+/// PR #88: thousands of searches a frame, 30 s frames, the title's
+/// watchdog).
 pub(crate) fn reserve(len: usize) -> Option<usize> {
-    reserve_between(len, 1 << 32, 1 << 37)
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static FAILED_AT_MS: AtomicU64 = AtomicU64::new(0);
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    if let Some(at) = from_pool(len) {
+        return Some(at);
+    }
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let failed = FAILED_AT_MS.load(Relaxed);
+    if failed != 0 && now < failed + 1000 {
+        return None;
+    }
+    let at = reserve_between(len, 1 << 32, 1 << 37);
+    if at.is_none() {
+        let error = last_error();
+        FAILED_AT_MS.store(now, Relaxed);
+        let n = FAILURES.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                bytes = len,
+                error,
+                times = n,
+                "no room left below 2^37 for memory shaders read by address; none looked for again for a second"
+            );
+        }
+    }
+    at
+}
+
+/// Whether an upload that finds no room where shaders reach it by address
+/// comes from the process heap instead of failing (on by default;
+/// `VICTORY_UPLOAD_HEAP_FALLBACK=0`: null, as before). A null ends the run
+/// in the title's structure builder ("Failed to allocate upload buffer");
+/// from the heap, its shaders may read zeros from it (Kemerd e69e39c5).
+fn heap_fallback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_HEAP_FALLBACK").is_none_or(|v| v != "0"))
 }
 
 /// As [`reserve`], for memory of ours that no shader finds by its address
@@ -155,7 +290,27 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
+                let Some(at) = reserve(blocks * BLOCK) else {
+                    // the caller answers null and the title's structure builder ends the run on it
+                    // ("Failed to allocate upload buffer"): what Windows said goes in the log first
+                    // (1455: the PC's memory and page file are used up; 8: no free range left)
+                    let error = last_error();
+                    tracing::error!(
+                        bytes = blocks * BLOCK,
+                        error,
+                        arenas = arenas.len(),
+                        "no memory for lists' uploads where shaders reach it by address (between 4 GiB and 128 GiB)"
+                    );
+                    if heap_fallback() {
+                        drop(arenas);
+                        static TOLD: std::sync::Once = std::sync::Once::new();
+                        TOLD.call_once(|| {
+                            tracing::warn!(bytes = len, "an upload from the process heap instead (VICTORY_UPLOAD_HEAP_FALLBACK): ray tracing may miss some of it")
+                        });
+                        return Some(Upload(Kind::Heap(vec![0; len])));
+                    }
+                    return None;
+                };
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });

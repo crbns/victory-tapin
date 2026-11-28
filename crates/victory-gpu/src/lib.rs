@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+mod buffers_ahead;
+#[cfg(windows)]
 mod aspect;
 // In every build for `VICTORY_SHOTS`; the rest of it with diagnostics.
 #[cfg(windows)]
@@ -65,6 +67,9 @@ mod dma;
 mod port;
 #[cfg(windows)]
 mod land;
+/// The livery probe for the lime-green vehicles (`VICTORY_LIVERY_PROBE=1`).
+#[cfg(windows)]
+mod livery;
 pub mod list;
 #[cfg(windows)]
 pub mod loading;

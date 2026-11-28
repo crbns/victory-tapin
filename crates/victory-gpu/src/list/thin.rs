@@ -545,10 +545,24 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
         return std::ptr::null_mut();
     }
     let front = front(this);
+    // A null ends the run in the title's structure builder ("Failed to
+    // allocate upload buffer"), so each reason is said once before it.
     if front.closed || front.recording.is_none() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(
+                size,
+                alignment,
+                closed = front.closed,
+                recording = front.recording.is_some(),
+                "allocate_upload on a list that is not recording (VICTORY_THIN=1): answering null"
+            );
+        }
         return std::ptr::null_mut();
     }
     let Some(mut block) = Upload::new(len) else {
+        // (`Upload::new` said why)
+        tracing::warn!(size, alignment, "allocate_upload: no room for the list's upload memory (VICTORY_THIN=1), answering null");
         return std::ptr::null_mut();
     };
     let start = block.start();
@@ -563,8 +577,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // The groups are read now, while the title's call has them; what they
+    // say goes with the count (`crate::host::syncs::classify_groups`).
+    let class = crate::host::syncs::classify_groups(count, groups);
+    front(this).put(BARRIER_GROUPS, &[u64::from(count) | u64::from(class) << 32]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -744,7 +761,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => super::barrier_groups_as(list, n as u32, (w[0] >> 32) as u8),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

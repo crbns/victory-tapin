@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
-use super::host::{GraphicsState, HostPipeline};
+use super::host::{GraphicsState, HostPipeline, TargetFormats};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -62,6 +62,12 @@ pub(crate) struct Pending {
     /// [`colour_first_targets`] of the former: made before the other
     /// requested ones ([`Queue::colour`]).
     colour_first: bool,
+    /// The formats its state declares for what a draw draws into (zeros
+    /// without a graphics state), and the same shaders and state for other
+    /// formats bound at a draw ([`for_formats`], `VICTORY_TARGET_VARIANTS`):
+    /// a chain from the title's pipeline, one link per set of formats met.
+    pub(crate) formats: TargetFormats,
+    variant: OnceLock<Arc<Pending>>,
 }
 
 /// `VICTORY_PIPELINE_COLOUR_FIRST=<n>` (unset or 0: off): requested
@@ -354,6 +360,7 @@ impl Pending {
             || scene_input;
         let left_out = left_out(&shaders);
         let colour_first = goes_colour_first(graphics.as_deref(), screen, colour_first_targets());
+        let graphics_formats = graphics.as_ref().map_or([0; 9], |g| g.formats());
         Pending {
             screen,
             scene_input,
@@ -370,6 +377,8 @@ impl Pending {
             asked_frame: AtomicU64::new(u64::MAX),
             fronted: AtomicBool::new(false),
             colour_first,
+            formats: graphics_formats,
+            variant: OnceLock::new(),
         }
     }
 
@@ -378,11 +387,25 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
+        });
+    }
+
+    /// [`Pending::make`] with `build`: a build that panics (a translator
+    /// bug) leaves the pipeline refused and still wakes its waiters, and the
+    /// worker goes on (fxceless 46da5eec, #1353). Before, the entry stayed
+    /// "being made" for good and a draw that waited for it hung.
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        self.made.get_or_init(|| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+            Ok(pipeline) => pipeline,
+            Err(_) => {
+                tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked: refused");
+                None
+            }
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -475,6 +498,81 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
+/// `VICTORY_TARGET_VARIANTS` (after fxceless a35c5573; unset or 0: off,
+/// nothing is compared): 1, a draw into a render target of another format
+/// than its pipeline declares for that slot gets a host pipeline of the same
+/// shaders and state made for the bound formats (queued at its first draw,
+/// made by a worker, dropped while not made, as any); 2, such draws are only
+/// counted and logged, and go out with the title's pipeline as before.
+pub(crate) fn target_variants() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = std::env::var("VICTORY_TARGET_VARIANTS").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(2);
+        if mode != 0 {
+            tracing::info!(
+                mode,
+                "draws into render targets of another format than their pipeline declares: {} (VICTORY_TARGET_VARIANTS)",
+                if mode == 1 { "a pipeline for the bound formats" } else { "counted only" }
+            );
+        }
+        mode
+    })
+}
+
+/// Pipelines met with other bound formats (a link added to a chain), and
+/// draws whose bound formats differed from their pipeline's, since the start.
+static VARIANTS: AtomicU64 = AtomicU64::new(0);
+static VARIANT_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// The host pipeline for a draw with `p` into views of the formats `bound`,
+/// which `p` does not declare (`host::formats_differ`): with
+/// `VICTORY_TARGET_VARIANTS=1` that of the same shaders and state for those
+/// formats; with 2 (or without a graphics state) `p`'s own, counted.
+#[cold]
+pub(crate) fn for_formats<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    let draws = VARIANT_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+    if draws.is_power_of_two() || draws.is_multiple_of(100_000) {
+        tracing::info!(
+            draws,
+            pipelines = VARIANTS.load(Ordering::Relaxed),
+            mode = target_variants(),
+            "draws into render targets of another format than their pipeline declares, since the start (VICTORY_TARGET_VARIANTS)"
+        );
+    }
+    let Some(g) = p.graphics.as_deref() else {
+        return ready(p);
+    };
+    let link = variant(p, g, &super::host::formats_for(&p.formats, bound));
+    if target_variants() == 1 { ready(link) } else { ready(p) }
+}
+
+/// The pipeline of `p`'s shaders and its state `g` for the formats `bound`:
+/// found in the chain that starts at `p`, or added to it (logged then: once
+/// per pipeline and set of formats; past 64 links, `p` itself).
+fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) -> &'a Arc<Pending> {
+    let mut at = p;
+    for _ in 0..64 {
+        let next = at.variant.get_or_init(|| {
+            let so_far = VARIANTS.fetch_add(1, Ordering::Relaxed) + 1;
+            if so_far <= 200 || so_far.is_multiple_of(100) {
+                tracing::info!(
+                    pipeline = %hashes(p),
+                    declared = ?p.formats,
+                    bound = ?bound,
+                    so_far,
+                    "a pipeline drawn into render targets of other formats than it declares (eight targets, then depth; VICTORY_TARGET_VARIANTS)"
+                );
+            }
+            Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(g.with_formats(bound)))))
+        });
+        if next.formats == *bound {
+            return next;
+        }
+        at = next;
+    }
+    p
+}
+
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
@@ -1235,6 +1333,23 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    /// A build that panics leaves its pipeline refused, and the next is made
+    /// (fxceless 46da5eec).
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let bad = Arc::new(Pending::new(Vec::new(), None));
+        let good = Arc::new(Pending::new(Vec::new(), None));
+        let (failed, next) = (bad.clone(), good.clone());
+        let worker = std::thread::spawn(move || {
+            failed.make_with(|| panic!("synthetic pipeline build panic"));
+            next.make_with(|| None);
+        });
+        worker.join().expect("the pipeline worker survives");
+        assert!(matches!(bad.made.get(), Some(None)));
+        assert!(matches!(good.made.get(), Some(None)));
+        bad.make_with(|| panic!("a refused pipeline stays complete"));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

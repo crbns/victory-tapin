@@ -283,7 +283,7 @@ impl Detached {
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -309,6 +309,37 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+// Idle-list trim: Kemerd 2be0a9f6 (from skornuta/victory-memory-stack
+// 57fb136, GPL-3.0), ported.
+
+/// Idle lists destroyed by [`idle_trim`] since the start.
+#[cfg(windows)]
+pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// After how many seconds an idle list nobody took is destroyed, with its
+/// command allocators: `VICTORY_LIST_POOL_IDLE_S=<seconds>`, or with
+/// `VICTORY_ALLOCATOR_TRIM=1` its time (`crate::host::allocator_trim`);
+/// neither: never, as before. The pool is last in, first out, so the
+/// oldest entries are the surplus of a spike.
+#[cfg(windows)]
+fn idle_trim() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&s| s > 0)
+            .or_else(crate::host::allocator_trim)
+    })
+}
+
+/// How many of the first of `pushed_at` (oldest first) are older than
+/// `max_age` at `now`.
+#[cfg(windows)]
+fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize {
+    pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -331,13 +362,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => {
+        Some(Idle(list, _, _)) => {
             // (Idle since its reset, maybe for long: `cardmeter`.)
             list.meter_fresh();
             Some(list)
@@ -359,7 +390,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) {
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            // Its submission has run: its prelude serves another list
+            // (`VICTORY_PRELUDE_POOL`).
+            host.give_prelude();
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -368,8 +405,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            let now = crate::host::now_ms();
+            idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
+            // With `VICTORY_LIST_POOL_IDLE_S` or `VICTORY_ALLOCATOR_TRIM=1`:
+            // lists the frames did not need for that long are destroyed,
+            // with their allocators. Their submissions have run, as every
+            // idle list's.
+            if let Some(secs) = idle_trim() {
+                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+                let gone: Vec<Idle> = idle.0.drain(..n).collect();
+                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                drop(idle);
+                drop(gone);
+            }
         }
     }
 }
@@ -415,6 +465,7 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     current.close();
+    crate::host::syncs::add(crate::host::syncs::C::Cuts, 1);
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
@@ -868,26 +919,58 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && !barriers.is_null()
-    {
+    if let Some(list) = host_list_held(this) {
+        use crate::host::syncs::{C, add};
+        // A title call; a title wait not recorded yet
+        // (`VICTORY_SYNC_MERGE`, `crate::host::syncs`) goes in front of this
+        // call's barriers, or stays for the next command.
+        list.title_wait_call();
+        if barriers.is_null() {
+            return 0;
+        }
         if count > 0 {
-            with_state(this, |_, state| state.synced());
+            with_state_on(Some(list), this, |_, state| state.synced());
+            add(C::Legacy, 1);
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        for b in barriers {
+            match b.kind {
+                0 => add(C::LegacyTransitions, 1),
+                1 => add(C::LegacyAliasing, 1),
+                2 => add(C::LegacyUav, 1),
+                _ => {}
+            }
+        }
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        });
+        if buffers {
+            add(C::LegacyBuffers, 1);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+        if host.is_empty() {
+            // Only the wait: as the title's other waits.
+            if buffers {
+                list.title_wait(crate::host::syncs::NEEDS_WAIT, false);
+            }
+        } else if list.take_wait() {
+            // The wait not recorded yet, in front, stands for this call's too.
+            host.insert(0, UAV_BARRIER);
+            add(C::Recorded, 1);
+            if buffers {
+                add(C::Merged, 1);
+            }
+        } else if buffers {
+            host.push(UAV_BARRIER);
+            add(C::Recorded, 1);
         }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -912,6 +995,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
+        crate::host::syncs::add(crate::host::syncs::C::StateMoves, 1);
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
@@ -1660,10 +1744,12 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
-    {
-        with_state(this, |_, state| state.synced());
-        if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    if let Some(list) = host_list_held(this) {
+        // A title call that waits (`crate::host::syncs`).
+        list.title_wait_call();
+        with_state_on(Some(list), this, |_, state| state.synced());
+        crate::host::syncs::note_sync(flags, control, address, size);
+        {
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.
@@ -1682,10 +1768,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            // A wait for every earlier shader write: recorded, or left for
+            // the next command (`VICTORY_SYNC_MERGE`).
+            list.title_wait(crate::host::syncs::NEEDS_WAIT, true);
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2007,6 +2092,9 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_on(host_list_held(this), this, |list, s| {
+            // (Not a title call: a title wait not recorded yet first,
+            // `crate::host::syncs`.)
+            list.flush_waits();
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -2239,7 +2327,18 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    barrier_groups_as(this, count, crate::host::syncs::classify_groups(count, groups));
+    #[cfg(not(windows))]
+    let _ = (this, count, groups);
+}
+
+/// [`barrier_groups`] with the groups read at the title's call
+/// (`crate::host::syncs::classify_groups`): whether they wait for earlier
+/// work.
+#[cfg(windows)]
+pub(super) fn barrier_groups_as(this: This, count: u32, class: u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2248,19 +2347,18 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             return;
         }
     }
-    #[cfg(windows)]
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = host_list_held(this)
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        use crate::host::syncs::{C, add};
+        // A title call that waits: recorded, left for the next command
+        // (`VICTORY_SYNC_MERGE`), or not at all (`crate::host::syncs`).
+        list.title_wait_call();
+        with_state_on(Some(list), this, |_, state| state.synced());
+        add(C::GroupCalls, 1);
+        add(C::Groups, u64::from(count));
+        list.title_wait(class, true);
     }
-    #[cfg(not(windows))]
-    let _ = (this, count);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2323,6 +2421,7 @@ fn value_written(this: This, address: u64, value: u64) {
             return;
         };
         current.close();
+        crate::host::syncs::add(crate::host::syncs::C::Cuts, 1);
         fresh.meter_as(title_kind(list.kind));
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
@@ -2484,6 +2583,18 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Only the oldest idle lists, those past the age, are stale
+    /// (`VICTORY_LIST_POOL_IDLE_S`).
+    #[cfg(windows)]
+    #[test]
+    fn only_the_oldest_idle_lists_are_stale() {
+        assert_eq!(stale([10, 20, 900, 950].into_iter(), 1000, 100), 2);
+        assert_eq!(stale([950u64].into_iter(), 1000, 100), 0);
+        assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
+        // A clock that reads earlier than a push does not make it stale.
+        assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

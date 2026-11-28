@@ -497,6 +497,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    crate::buffers_ahead::want_card();
     // Only while the card has room: with this copy on it, a fifth of the
     // budget the system gives us must still be free. Copies are made when
     // the world loads, before the textures fill the card; the texture
@@ -535,7 +536,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    // (one made ahead, if it is of that size and one is in store:
+    // `crate::buffers_ahead`, `VICTORY_BUFFERS_AHEAD`)
+    let ahead = if size == crate::buffers_ahead::SIZE { crate::buffers_ahead::card() } else { None };
+    let buffer = ahead.or_else(|| host.uav_buffer(size));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -1694,6 +1698,86 @@ struct Workers {
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+    /// How many [`Hot`] stand: while one does, an idle helper waits awake
+    /// ([`passes_hot_us`]).
+    hot: std::sync::atomic::AtomicUsize,
+    /// [`now_us`] of the last job begun or ended, or of the last [`hot`].
+    busy_at: AtomicU64,
+}
+
+// `VICTORY_PASSES_HOT`: Kemerd 2be0a9f6 (trustno1's long-session drop), ported.
+
+/// Microseconds since the first call (for [`Workers::busy_at`]).
+fn now_us() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+static HOT_US: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `VICTORY_PASSES_HOT` (microseconds; `0` by default: off, as before):
+/// while a submission is prepared ([`hot`], from its start to its end) the
+/// kept threads are woken at its start, and an idle one waits awake for the
+/// next pass instead of sleeping, up to this long after the last work or
+/// the start, giving way to other threads of its core now and then. A pass
+/// then finds them awake, and their waking overlaps the submission's asking
+/// and planning. Only when work starts changes, not what is done nor by
+/// whom.
+///
+/// Kemerd measured with `1` (woken at each submission's start, back asleep
+/// soon after; RTX 4090, 7950X3D, 30 fps cap): the longest walking frame
+/// went from 525 to 145 ms. Longer values keep cores spinning: with more
+/// threads busy than cores a pass's overhead grew from 28 to 119 us. On 12
+/// cores / 24 threads keep it at 1.
+pub(crate) fn passes_hot_us() -> u64 {
+    let v = HOT_US.load(Ordering::Relaxed);
+    if v != u64::MAX {
+        return v;
+    }
+    let v = std::env::var("VICTORY_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    HOT_US.store(v, Ordering::Relaxed);
+    v
+}
+
+/// Tests: [`passes_hot_us`] (`None`: as the environment says).
+#[cfg(test)]
+pub(crate) fn set_passes_hot(hot: Option<u64>) {
+    HOT_US.store(hot.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// While held, the kept threads of [`wide`] are kept awake ([`passes_hot_us`]).
+pub(crate) struct Hot(bool);
+
+/// Keeps the kept threads awake for a while ([`passes_hot_us`]): taken where
+/// a submission's preparing begins, dropped where it ends.
+pub(crate) fn hot() -> Hot {
+    if passes_hot_us() == 0 {
+        return Hot(false);
+    }
+    let workers = workers();
+    workers.busy_at.store(now_us(), Ordering::Relaxed);
+    if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
+        // Woken now, they are awake when the first pass comes.
+        let _queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.more.notify_all();
+    }
+    Hot(true)
+}
+
+impl Drop for Hot {
+    fn drop(&mut self) {
+        if self.0 {
+            workers().hot.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// With [`hot`]: whether an idle kept thread is to stay awake.
+fn stay_awake(workers: &Workers) -> bool {
+    let most = passes_hot_us();
+    most != 0
+        && workers.hot.load(Ordering::Acquire) > 0
+        && now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
@@ -1716,8 +1800,21 @@ fn spin(there: impl Fn() -> bool) {
 /// How many threads are kept for [`wide`].
 /// Under `VICTORY_CCX_PLACE`, no more than the processors they are placed
 /// on: they spin before they sleep.
+///
+/// `VICTORY_WIDE_THREADS=<n>` (1 to 32) in place of a quarter of the
+/// logical processors, 2 to 6 (6 on a 3900X). From Kemerd 2be0a9f6, whose
+/// default became three eighths, 2 to 8: on 16 logical processors 4 → 6
+/// threads, the opening's cutscenes had 13 seconds of 256 at 40 ms a frame
+/// or more in place of 28, and streaming 38.9 ms a frame in place of 41.6
+/// (its runs v5q, v6q; gameplay not measured). The CCX cap still applies.
 fn wide_threads() -> usize {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
+        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        Some(n)
+    });
+    let threads = asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6));
     crate::ccx::chain_threads().map_or(threads, |n| threads.min(n.max(2)))
 }
 
@@ -1728,6 +1825,8 @@ fn workers() -> &'static Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        hot: std::sync::atomic::AtomicUsize::new(0),
+        busy_at: AtomicU64::new(0),
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -1738,21 +1837,47 @@ fn workers() -> &'static Workers {
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     priority.keep();
-                    let job = {
+                    let job = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        // While a submission is prepared: awake until work
+                        // comes (`passes_hot_us`; off: never).
+                        let mut turns = 0u32;
+                        while workers.there.load(Ordering::Acquire) == 0 && stay_awake(workers) {
+                            for _ in 0..32 {
+                                std::hint::spin_loop();
+                            }
+                            turns = turns.wrapping_add(1);
+                            if turns.is_multiple_of(16) {
+                                std::thread::yield_now();
+                            }
+                        }
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
+                                break 'found job;
+                            }
+                            if stay_awake(workers) {
+                                // (Back to waiting awake, without the lock.)
+                                continue 'found;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                            // (Woken by `hot`, or for a job: looked for again.)
+                            if stay_awake(workers) && workers.there.load(Ordering::Acquire) == 0 {
+                                continue 'found;
+                            }
                         }
                     };
+                    if passes_hot_us() != 0 {
+                        workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    }
                     let _working = crate::timeline::span("a job for another thread");
                     job();
+                    if passes_hot_us() != 0 {
+                        workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    }
                 }
             });
         }
@@ -2060,19 +2185,133 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
 /// [`Shadow::copy_back_with`] takes them; found on several threads.
 pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    find_some(work, false).into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// `VICTORY_LOOK_TRY_LOCK=1` (off by default): the relay's look through
+/// copies in the PC's memory beside the fetch ([`find_some`] with `defer`)
+/// leaves a copy whose snapshot lock another thread holds to the look after
+/// the fetch, instead of waiting for it there. Read once.
+pub(crate) fn look_try_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LOOK_TRY_LOCK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the relay's look beside the fetch leaves copies whose snapshot is locked for later (VICTORY_LOOK_TRY_LOCK)");
+        }
+        on
+    })
+}
+
+/// Since the last frame-rate line, of [`find_some`]: [0] calls, [1] ranges,
+/// [2] ranges whose snapshot lock was held by another thread, [3]
+/// microseconds waited for those locks, [4] microseconds of the compare
+/// itself, [5] bytes compared, [6] ranges left for later (`defer`), [7]
+/// microseconds of the calls in all.
+static LOOK: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// [`find_all`]; with `defer`, under [`look_try_lock`], a range whose copy's
+/// snapshot lock is held elsewhere is not looked through and is `None`:
+/// the caller looks again later (without `defer`). Every other range is
+/// `Some`, as [`find_all`] has it.
+pub(crate) fn find_some(work: &[(Arc<Shadow>, usize, usize)], defer: bool) -> Vec<Option<Vec<(usize, usize)>>> {
+    find_some_as(work, defer && look_try_lock())
+}
+
+/// [`find_some`], `defer` as given (the switch already asked).
+fn find_some_as(work: &[(Arc<Shadow>, usize, usize)], defer: bool) -> Vec<Option<Vec<(usize, usize)>>> {
+    let began = std::time::Instant::now();
+    let mut left = vec![false; work.len()];
+    let mut bytes = 0u64;
     let scans = work
         .iter()
-        .map(|(shadow, address, end)| {
+        .zip(left.iter_mut())
+        .map(|((shadow, address, end), left)| {
             let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
-            match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+            let snapshot = match shadow.before.try_lock() {
+                Ok(held) => Some(held),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    LOOK[2].fetch_add(1, Ordering::Relaxed);
+                    if defer {
+                        None
+                    } else {
+                        let waiting = std::time::Instant::now();
+                        let held = shadow.before.lock().unwrap_or_else(|e| e.into_inner());
+                        LOOK[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        Some(held)
+                    }
+                }
+            };
+            let Some(snapshot) = snapshot else {
+                *left = true;
+                return (0, 0, 0, 0, 0);
+            };
+            match snapshot.as_ref() {
+                Some(before) => {
+                    bytes += to.saturating_sub(from) as u64;
+                    (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to)
+                }
                 None => (0, 0, 0, 0, 0),
             }
         })
         .collect();
-    find_pieces(scans)
+    let scanning = std::time::Instant::now();
+    let found = find_pieces(scans);
+    let done = std::time::Instant::now();
+    let deferred = left.iter().filter(|&&l| l).count() as u64;
+    for (i, n) in [(0, 1), (1, work.len() as u64), (4, (done - scanning).as_micros() as u64), (5, bytes), (6, deferred)] {
+        LOOK[i].fetch_add(n, Ordering::Relaxed);
+    }
+    LOOK[7].fetch_add((done - began).as_micros() as u64, Ordering::Relaxed);
+    found.into_iter().zip(left).map(|(found, left)| (!left).then_some(found)).collect()
+}
+
+/// Since the last frame-rate line, of the small reads of title memory that
+/// flights' shaders may write (fills of upload memory, buffer copies' sources)
+/// that were asked whether they go on without waiting for the flights
+/// (`fill_is_titles` in `crate::host`, `VICTORY_FILL_TITLE=1`): [0] asked,
+/// [1] went on as the title wrote the bytes since they were last taken, [2]
+/// went on as no shader write landed there lately, [3] asked with the switch
+/// on and waited all the same.
+pub(crate) static FILL_TITLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For the frame-rate line: [`LOOK`] and [`FILL_TITLE`] per frame; nothing
+/// without a call.
+fn look_line(frames: f64) {
+    let f: Vec<f64> = FILL_TITLE.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if f[0] > 0.0 {
+        tracing::info!(
+            "small reads of title memory that flights may write (fills of upload memory, copies' sources), per frame: {:.2} that \
+             would wait for flights; {:.2} went on as the title wrote them since they were taken, {:.2} as no shader write landed \
+             there in 600 frames, {:.2} waited (VICTORY_FILL_TITLE={})",
+            f[0],
+            f[1],
+            f[2],
+            f[3],
+            u8::from(std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1")),
+        );
+    }
+    let c: Vec<f64> = LOOK.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if c[0] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "looks through copies in the PC's memory for shader writes, per frame: {:.1} calls over {:.1} ranges, {:.2} ms in all; \
+         {:.3} MB compared in {:.2} ms; {:.2} ranges found their snapshot locked by another thread, waited for {:.2} ms, \
+         {:.2} left for the look after the fetch (VICTORY_LOOK_TRY_LOCK={})",
+        c[0],
+        c[1],
+        c[7] / 1000.0,
+        c[5] / (1 << 20) as f64,
+        c[4] / 1000.0,
+        c[2],
+        c[3] / 1000.0,
+        c[6],
+        u8::from(look_try_lock()),
+    );
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
@@ -2170,6 +2409,7 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    look_line(frames);
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -2190,10 +2430,79 @@ pub(crate) fn back_line(frames: f64) {
 }
 
 #[cfg(test)]
+mod look_tests {
+    use super::{PIECE, Shadow, find_all, find_some_as};
+    use std::sync::Arc;
+
+    /// A copy in the PC's memory of `len` bytes at title `title`, its
+    /// snapshot equal to its bytes; `None` without a card.
+    fn copy_of(title: usize, len: usize) -> Option<Arc<Shadow>> {
+        let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+        // SAFETY: the mapping, `len` bytes.
+        unsafe { std::ptr::write_bytes(data, 7, len) };
+        let shadow = Shadow::new(buffer, data, 0, title as u64, len as u64);
+        *shadow.before.lock().unwrap() = Some(vec![7; len]);
+        Some(Arc::new(shadow))
+    }
+
+    fn poke(shadow: &Shadow, at: usize) {
+        // SAFETY: inside the mapping.
+        unsafe { *shadow.data.add(at) = 9 };
+    }
+
+    #[test]
+    fn a_locked_snapshot_is_left_for_later_and_found_then() {
+        let (Some(a), Some(b)) = (copy_of(0x10_0000, 2 * PIECE), copy_of(0x20_0000, 2 * PIECE)) else {
+            return;
+        };
+        poke(&a, PIECE + 5);
+        poke(&b, 3);
+        let work = vec![(a.clone(), 0x10_0000, 0x10_0000 + 2 * PIECE), (b.clone(), 0x20_0000, 0x20_0000 + 2 * PIECE)];
+        // Nothing held: both looked through, as `find_all` has them.
+        let all = find_all(&work);
+        assert_eq!(find_some_as(&work, true), all.iter().cloned().map(Some).collect::<Vec<_>>());
+        assert_eq!(all, vec![vec![(PIECE, PIECE)], vec![(0, PIECE)]]);
+        // `b`'s snapshot held by another thread: left, `a` found.
+        let held = b.before.lock().unwrap();
+        let some = std::thread::scope(|s| s.spawn(|| find_some_as(&work, true)).join().unwrap());
+        assert_eq!(some, vec![Some(vec![(PIECE, PIECE)]), None]);
+        // Without `defer` the look waits for the lock and finds it.
+        let waited = std::thread::scope(|s| {
+            let looking = s.spawn(|| find_some_as(&work, false));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(held);
+            looking.join().unwrap()
+        });
+        assert_eq!(waited, vec![Some(vec![(PIECE, PIECE)]), Some(vec![(0, PIECE)])]);
+        // Looked at again later, the range left gives what it held.
+        assert_eq!(find_all(&work[1..]), vec![vec![(0, PIECE)]]);
+    }
+}
+
+#[cfg(test)]
 mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_lean};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// With the kept threads kept awake ([`super::hot`],
+    /// `VICTORY_PASSES_HOT`), every job still runs once, and `wide_each`
+    /// returns only when all have.
+    #[test]
+    fn hot_helpers_run_every_job() {
+        super::set_passes_hot(Some(2000));
+        let hot = super::hot();
+        for n in [2usize, 3, 7, 40, 1000] {
+            let done = Arc::new(AtomicUsize::new(0));
+            let seen = done.clone();
+            super::wide_each(n, move |_| {
+                seen.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(done.load(Ordering::Relaxed), n);
+        }
+        drop(hot);
+        super::set_passes_hot(None);
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -3922,6 +4231,23 @@ impl Shadow {
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
+    }
+
+    /// For the livery probe (`crate::livery`, from fxceless de57b010): what
+    /// the copy's CPU side holds of the title's `len` bytes at `address` (of
+    /// a copy in the card's memory: what was last put there for the card).
+    /// `None` outside the copy, and for title memory in place, which is no
+    /// copy. A refresh of another thread may be writing there: the answer is
+    /// of the moment.
+    pub(crate) fn held_at(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+        let at = address.checked_sub(self.start)?;
+        if self.place.is_some() || self.data.is_null() || at.checked_add(len as u64)? > self.len {
+            return None;
+        }
+        let mut held = vec![0u8; len];
+        // SAFETY: inside the copy's mapping, which lives as long as the copy.
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(at as usize).cast_const(), held.as_mut_ptr(), len) };
+        Some(held)
     }
 
     /// Offset of a title address from the buffer's start.

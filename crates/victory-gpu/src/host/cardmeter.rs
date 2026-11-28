@@ -403,10 +403,12 @@ impl HostList {
         // SAFETY: the list is open and holds nothing but its first stamp;
         // nothing of its allocator is on the card.
         let reset = unsafe {
+            let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let allocator = &allocator.0;
             self.list
                 .Close()
-                .and_then(|()| self.allocator.Reset())
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+                .and_then(|()| allocator.Reset())
+                .and_then(|()| self.list.Reset(allocator, None))
         };
         if let Err(e) = reset {
             super::fail(format_args!("a host command list did not reset for the card meter ({e})"));

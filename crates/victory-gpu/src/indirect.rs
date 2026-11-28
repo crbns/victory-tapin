@@ -519,6 +519,7 @@ fn record_clamp_as(
     // waits for every earlier shader write out (the state changes stay).
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    crate::host::syncs::add(crate::host::syncs::C::ClampPasses, 1);
     #[cfg(feature = "diagnostics")]
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
@@ -605,6 +606,7 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    crate::host::syncs::add(crate::host::syncs::C::ClampPasses, 1);
     let metered = crate::host::cardmeter::inside(list);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
     crate::host::cardmeter::inside_end(list, metered, crate::host::cardmeter::Kind::Clamps);

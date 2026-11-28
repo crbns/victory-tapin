@@ -36,6 +36,12 @@
 //! `card_direct_busy_ms` and `card_copyq_busy_ms` (the time some list of
 //! the drawing queue, of the copy queues, ran). They are of the second
 //! before the row's, as the meter's line is.
+//!
+//! Last, the card waits per frame ([`super::syncs`], always filled):
+//! `sync_title_waits` (the title's barrier group calls, pipeline syncs and
+//! legacy barrier calls naming buffers), `sync_recorded` (waits for all
+//! earlier work recorded for them), `sync_merged`, `sync_skipped`, then ours:
+//! `sync_state_moves`, `sync_clamp_passes`, `sync_place_waits`, `sync_cuts`.
 
 use std::io::Write;
 
@@ -77,7 +83,7 @@ impl StatsFile {
             }
         };
         let mut out = std::io::BufWriter::new(file);
-        let _ = writeln!(out, "{HEADER},{}", super::cardmeter::columns());
+        let _ = writeln!(out, "{HEADER},{},{}", super::cardmeter::columns(), super::syncs::columns());
         let _ = out.flush();
         tracing::info!("VICTORY_STATS: frame stats to {shown}");
         Some(StatsFile { out, start: std::time::Instant::now() })
@@ -124,6 +130,8 @@ fn line(seconds: f64, frame_ms: &mut [f64], row: &Row) -> String {
     // guard_faults: no counter in this build.
     line.push(',');
     line.push_str(&super::cardmeter::fields_of(row.metered));
+    line.push(',');
+    line.push_str(&super::syncs::fields());
     line
 }
 
@@ -136,7 +144,8 @@ mod tests {
     #[test]
     fn rows_match_the_header() {
         assert_eq!(HEADER.split(',').count(), 24);
-        let header = format!("{HEADER},{}", super::super::cardmeter::columns());
+        let header = format!("{HEADER},{},{}", super::super::cardmeter::columns(), super::super::syncs::columns());
+        let meter_end = 24 + super::super::cardmeter::columns().split(',').count();
         let columns = header.split(',').count();
         assert!(header.split(',').all(|c| c == c.trim() && !c.is_empty()));
         let row = Row {
@@ -153,7 +162,7 @@ mod tests {
         assert_eq!(&fields[..8], ["1.0", "3", "30.00", "33.30", "20.00", "30.00", "40.00", "40.00"]);
         assert_eq!(&fields[19..24], ["2", "8000", "5000", "400", ""]);
         // Without the meter its columns are empty.
-        assert!(fields[24..].iter().all(|f| f.is_empty()));
+        assert!(fields[24..meter_end].iter().all(|f| f.is_empty()));
         let without = Row { card: None, ..row };
         assert_eq!(line(0.0, &mut [], &without).split(',').count(), columns);
     }
