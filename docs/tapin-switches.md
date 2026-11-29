@@ -1,6 +1,6 @@
 # The launcher's switch set
 
-`scripts/play-tapin.ps1` sets about 125 `VICTORY_*` switches. This page says what they amount to; the README's
+`scripts/play-tapin.ps1` sets about 145 `VICTORY_*` switches. This page says what they amount to; the README's
 [feature table](../README.md#features-on-off-and-experimental) says which are on, off or experimental and whose
 work each is. What every switch does in detail is in a comment where the code reads it (search the crates for its
 name).
@@ -50,6 +50,16 @@ name).
 | `VICTORY_FRAME_INTERVAL_US` | 1000 | no frame cap (`-Fps`) |
 | `VICTORY_DISPLAY_MODE` | 1920x1080 | the window size (`-Res`) |
 | `VICTORY_TEXTURE_STATS`, `VICTORY_CARD_METER` | 1 | only with `-Stats`: the 5 s texture and memory line, card time by kind |
+| `VICTORY_POOL_SPARE_BLOCKS`, `VICTORY_POOL_COMPACT`, `VICTORY_POOL_FULLEST` | 4, 1, 1 | sparse texture blocks compacted into the fullest ones and given back, 4 kept spare (r35 launcher) |
+| `VICTORY_CARD_BUFFERS_MB` | 1024 | card copies of title buffers capped at 1,024 MB |
+| `VICTORY_TEXTURE_SAFE_SHOW`, `VICTORY_TEXTURE_SUBSTITUTE_MS` | 1, 250 | no texture shown before its data has landed; another texture for at most 250 ms, the neutral one after (r35) |
+| `VICTORY_TEXTURE_RESCUE`, `VICTORY_TEXTURE_RESCUE_MB` | 512, 48 | while the card is full, small copies for slots without their own texture (r35) |
+| `VICTORY_QUEUE_SCAN_CHUNK`, `VICTORY_POOL_BURST_HOLD`, `VICTORY_TEXTURE_BURST_MS` | 2048, 1, 40 | the texture queue in parts, no compaction during load bursts (r35) |
+| `VICTORY_EXPOSURE_MAX_OPEN`, `VICTORY_CORONA_SCALE`, `VICTORY_GLARE_SCALE` | -1:0.5, 0.25, 0.5 | night exposure opens slower above EV -1, smaller coronas and flare stars (edits the game's shaders) |
+| `VICTORY_AMBIENT_SPECULAR_BOUND`, `VICTORY_AMBIENT_ROOM`, `VICTORY_AMBIENT_INDOOR` | 10, 1, 0.2 | light estimate: reflections bounded, occlusion from the room, no sky fill indoors |
+| `VICTORY_REFLECT_FALLBACK` | 1 | traced glass and water texels lit by the game's own probe programs instead of black |
+| `VICTORY_AMBIENT_FAST`, `VICTORY_FILL_TITLE_FAST`, `VICTORY_CARD_STEPS_FAST` | 1 | ambient pass in about a third of the card time, fewer locks per refresh |
+| `VICTORY_VIEW_REMAP` | 0 | the NVIDIA view-heap map off (see below) |
 
 ## Left out on purpose
 
@@ -58,6 +68,12 @@ name).
 - `VICTORY_ALIAS_TEXTURES`, `VICTORY_RECHECK_PARTLY`, `VICTORY_HEAP_RECHECK_MIPS` / `_EVERY`: texture correctness
   ports that cost too much CPU time in a run.
 - `VICTORY_DLSS`, `VICTORY_FSR_FG`: optional, need NVIDIA's or AMD's own libraries, which you fetch yourself.
+- `VICTORY_UNIFIED`, `VICTORY_REFRESH_DIRTY`, `VICTORY_POLLED_CHECK`, `VICTORY_CARD_PROTECT`, `VICTORY_REFRESH_PLAN`:
+  the refresh planner and unified-memory stages, which skip refreshes of buffers judged unchanged; not proven safe
+  yet (their checks still find title writes nothing reported).
+- `VICTORY_COMPARISON_FILTER_FIX`: changes what some shadow and light lookups return; unconfirmed in game.
+- `VICTORY_CPU_READ_PROBE`, `VICTORY_CLASS_METER`, `VICTORY_LIME_CATCH`, `VICTORY_EXPOSURE_LOG`, `VICTORY_VRAM_SNAPSHOT`,
+  `VICTORY_DEPTH_TRACE`, `VICTORY_RAY_COUNT`: measuring only.
 - Diagnostics: `VICTORY_STATS` (per-second CSV), `VICTORY_SHOTS` (timed screenshots, kept outside the repository),
   `VICTORY_LIVERY_PROBE`, `VICTORY_SYNC_GROUPS`, `VICTORY_HEAP_CAP_PROBE`, `VICTORY_DROP_WHY`.
 

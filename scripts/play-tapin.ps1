@@ -7,6 +7,8 @@
 #   .\scripts\play-tapin.ps1 -Exe ... -Stats                     a memory and texture-queue line in the log every 5 s
 #   .\scripts\play-tapin.ps1 -Exe ... -TitleSettings keep        do not touch the title's own settings.xml
 #   .\scripts\play-tapin.ps1 -Exe ... -More @{VICTORY_XMEM_USED='title'}   add or override switches ('' unsets one)
+#   .\scripts\play-tapin.ps1 -Exe ... -More @{VICTORY_DLSS='1'; VICTORY_DLSS_MODE='performance'}
+#                                                                DLSS (optional; NVIDIA's files, docs\dlss.md), as r35 was measured
 #
 # What each switch does is described in a comment where the code reads it (search the crates for its name), and
 # README.md lists the important ones. Build first (README), or let this script build once. Run it from a normal
@@ -137,6 +139,30 @@ $settings = [ordered]@{
     VICTORY_DS_PRIORITY = '-1'; VICTORY_DS_WORKERS = '12'
     # Shared-memory bounds and loop atomics in translated shaders.
     VICTORY_LDS_BOUNDS = '1'; VICTORY_LDS_LOOP_ATOMICS = '1'
+
+    # --- r25-r35 (this fork): the set build r35 was tested with ---
+    # Texture blocks: 4 kept spare, sparse blocks compacted into the fullest ones and given back (over the budget
+    # 0 s in the r35 test run); card copies of title buffers capped at 1,024 MB.
+    VICTORY_POOL_SPARE_BLOCKS = '4'; VICTORY_POOL_COMPACT = '1'; VICTORY_POOL_FULLEST = '1'
+    VICTORY_CARD_BUFFERS_MB = '1024'
+    # Textures are never shown before their data has landed: the neutral texture meanwhile, another texture for at
+    # most 250 ms; small copies for slots without their own while the card is full (512 a pass, 48 MB a second);
+    # the queue scanned in parts of 2,048; no compaction during a load burst.
+    VICTORY_TEXTURE_SAFE_SHOW = '1'; VICTORY_TEXTURE_SUBSTITUTE_MS = '250'
+    VICTORY_TEXTURE_RESCUE = '512'; VICTORY_TEXTURE_RESCUE_MB = '48'; VICTORY_QUEUE_SCAN_CHUNK = '2048'
+    VICTORY_POOL_BURST_HOLD = '1'; VICTORY_TEXTURE_BURST_MS = '40'
+    # Night picture: above EV -1 the auto-exposure opens only half as fast; coronas drawn with a quarter of their
+    # light, flare stars at half their size (these edit the game's shaders: the first start re-translates them).
+    VICTORY_EXPOSURE_MAX_OPEN = '-1:0.5'; VICTORY_CORONA_SCALE = '0.25'; VICTORY_GLARE_SCALE = '0.5'
+    # Light without ray tracing: reflections of rays that hit nothing at most 10x the screen's mean, occlusion from
+    # the room around a point, no sky fill indoors; glass and water texels the game traces lit by its own probe
+    # programs instead of left black.
+    VICTORY_AMBIENT_SPECULAR_BOUND = '10'; VICTORY_AMBIENT_ROOM = '1'; VICTORY_AMBIENT_INDOOR = '0.2'
+    VICTORY_REFLECT_FALLBACK = '1'
+    # CPU and card time: the ambient pass in about a third of the card time (same picture), fewer locks per refresh.
+    VICTORY_AMBIENT_FAST = '1'; VICTORY_FILL_TITLE_FAST = '1'; VICTORY_CARD_STEPS_FAST = '1'
+    # The NVIDIA view heap map stays off (experimental, slower).
+    VICTORY_VIEW_REMAP = '0'
 }
 if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
 if ($Res -eq '1080') { $settings.VICTORY_DISPLAY_MODE = '1920x1080' }
