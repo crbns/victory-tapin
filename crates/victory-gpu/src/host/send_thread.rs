@@ -66,6 +66,12 @@ pub(super) struct Job {
     /// Set once the fence value was signalled, so a panic after that does
     /// not signal it a second time.
     signalled: bool,
+    /// The submission's snapshots, taken in `run` before the lists go to
+    /// the queue (`crate::shadow::snapshots_on_send`); `None` without it.
+    snapshots: Option<crate::shadow::NotedSnapshots>,
+    /// Whether its snapshots are counted in [`State::snaps_handed`] and not
+    /// yet in [`State::snaps_taken`] ([`wait_snapshots`]).
+    snaps_counted: bool,
     /// Ticks before sending, the stamp place and whether it is a compute
     /// queue's title submission (the arguments of `crate::timeline::sent`).
     #[cfg(feature = "diagnostics")]
@@ -84,9 +90,18 @@ impl Job {
             fence,
             sent_as,
             signalled: false,
+            snapshots: None,
+            snaps_counted: false,
             #[cfg(feature = "diagnostics")]
             timeline: None,
         }
+    }
+
+    /// The submission's snapshots go with the job, to be taken just before
+    /// its lists are sent (`crate::shadow::snapshots_on_send`).
+    pub(super) fn with_snapshots(mut self, snapshots: crate::shadow::NotedSnapshots) -> Job {
+        self.snapshots = Some(snapshots);
+        self
     }
 
     /// Notes what the timeline records when the lists are sent.
@@ -100,6 +115,11 @@ impl Job {
     /// `Host::submit` always did. The signal's result is returned; the
     /// caller fails the run on an error, after the bookkeeping it owes.
     pub(super) fn run(&mut self, host: &Host) -> windows::core::Result<()> {
+        // The snapshots first: the lists may write those bytes.
+        if let Some(snapshots) = self.snapshots.take() {
+            snapshots.take();
+        }
+        self.snaps_taken();
         // SAFETY: closed lists; the fence is ours.
         let signal = unsafe {
             let mut from = 0;
@@ -118,6 +138,16 @@ impl Job {
         host.card_sent();
         signal
     }
+
+    /// Its snapshots are taken (or never will be): [`wait_snapshots`] stops
+    /// waiting for them. Once.
+    fn snaps_taken(&mut self) {
+        if !std::mem::take(&mut self.snaps_counted) {
+            return;
+        }
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).snaps_taken += 1;
+        IDLE.notify_all();
+    }
 }
 
 /// What the thread and its waiters share.
@@ -128,22 +158,33 @@ struct State {
     handed: u64,
     /// Jobs the thread is finished with (sent, or failed and noted).
     done: u64,
+    /// Of the jobs handed over, those with snapshots to take
+    /// (`VICTORY_SNAPSHOTS_ON_SEND`), and those whose snapshots are taken.
+    snaps_handed: u64,
+    snaps_taken: u64,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { jobs: VecDeque::new(), handed: 0, done: 0 });
+static STATE: Mutex<State> = Mutex::new(State {
+    jobs: VecDeque::new(),
+    handed: 0,
+    done: 0,
+    snaps_handed: 0,
+    snaps_taken: 0,
+});
 /// The thread waits here for a job.
 static WORK: Condvar = Condvar::new();
 /// Threads in [`wait_idle`] wait here for `done` to reach `handed`.
 static IDLE: Condvar = Condvar::new();
 
 /// Jobs, nanoseconds the thread was busy in `run`, waits of the submitting
-/// thread that found it busy, nanoseconds of those waits, order violations.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// thread that found it busy, nanoseconds of those waits, order violations;
+/// waits in [`wait_snapshots`] that found snapshots not taken, nanoseconds.
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Queues `job` for the thread, starting it on the first call. `Err(job)`
 /// gives the job back when the thread could not be made (said once, never
 /// tried again): the caller sends it itself.
-pub(super) fn hand_over(job: Job) -> Result<(), Job> {
+pub(super) fn hand_over(mut job: Job) -> Result<(), Job> {
     static STARTED: OnceLock<bool> = OnceLock::new();
     let started = *STARTED.get_or_init(|| match std::thread::Builder::new().name("victory-send".into()).spawn(worker) {
         Ok(_) => {
@@ -159,11 +200,37 @@ pub(super) fn hand_over(job: Job) -> Result<(), Job> {
         return Err(job);
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if job.snapshots.is_some() {
+        job.snaps_counted = true;
+        state.snaps_handed += 1;
+    }
     state.jobs.push_back(job);
     state.handed += 1;
     drop(state);
     WORK.notify_one();
     Ok(())
+}
+
+/// Returns once the snapshots of every job handed over so far are taken
+/// (`VICTORY_SNAPSHOTS_ON_SEND`); at once when none is outstanding. The
+/// submitting thread calls it before it writes bytes into the references
+/// of copies (placed copies, `VICTORY_COPY_ORDER`'s rewrites): without the
+/// switch every earlier submission's snapshots were taken before then, and
+/// a take on this thread afterwards would put the mapping over those bytes
+/// (review 2026-11-28, finding 3). The take is the first thing a job does,
+/// so this waits for the jobs ahead of it to be sent at most.
+pub(super) fn wait_snapshots() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.snaps_handed == state.snaps_taken {
+        return;
+    }
+    let began = Instant::now();
+    while state.snaps_handed != state.snaps_taken {
+        state = IDLE.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(state);
+    STATS[5].fetch_add(1, Ordering::Relaxed);
+    STATS[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 /// Returns once the thread has sent everything handed over so far; at once
@@ -236,6 +303,8 @@ fn worker() {
             // SAFETY: our queue and fence; the value was reserved for this job.
             let _ = unsafe { host.queue.Signal(&host.fence, job.fence) };
         }
+        // (A panic in the take: nothing waits for it for good either.)
+        job.snaps_taken();
         // book the job as done and wake waiters before anything that can end the run
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(busy, Ordering::Relaxed);
@@ -256,18 +325,21 @@ fn worker() {
 /// `submit_split_line`); nothing is logged when no job was sent.
 pub(super) fn line(frames: f64) {
     let frames = frames.max(1.0);
-    let s: [f64; 5] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed) as f64);
-    if s[0] <= 0.0 && s[2] <= 0.0 && s[4] <= 0.0 {
+    let s: [f64; 7] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed) as f64);
+    if s[0] <= 0.0 && s[2] <= 0.0 && s[4] <= 0.0 && s[5] <= 0.0 {
         return;
     }
     tracing::info!(
         "submissions sent by a thread of their own per frame (VICTORY_SEND_THREAD=1): {:.1} jobs, {:.2} ms in the sends on it, \
-         the submitting thread waited {:.2} ms in {:.1} waits before putting its next list on the queue, {:.0} sent out of order",
+         the submitting thread waited {:.2} ms in {:.1} waits before putting its next list on the queue, {:.0} sent out of order, \
+         {:.2} ms in {:.1} waits for earlier snapshots before placed copies (VICTORY_SNAPSHOTS_ON_SEND)",
         s[0] / frames,
         s[1] / 1e6 / frames,
         s[3] / 1e6 / frames,
         s[2] / frames,
-        s[4] / frames
+        s[4] / frames,
+        s[6] / 1e6 / frames,
+        s[5] / frames
     );
 }
 
@@ -310,6 +382,31 @@ mod tests {
         assert!(!in_order(&mut last, 4, 0));
         assert!(!in_order(&mut last, 3, 0));
         assert!(in_order(&mut last, 5, 0));
+    }
+
+    /// `wait_snapshots` returns at once with nothing outstanding, and for a
+    /// handed job with snapshots waits until it has taken them (counted
+    /// once), not for its sending (review 2026-11-28, finding 3).
+    #[test]
+    fn placed_copies_wait_for_earlier_snapshots_only() {
+        wait_snapshots();
+        let mut job = Job::new(Vec::new(), Vec::new(), 1, 0).with_snapshots(crate::shadow::noted_snapshots());
+        // as `hand_over` counts it, without the thread
+        job.snaps_counted = true;
+        STATE.lock().unwrap().snaps_handed += 1;
+        let taker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if let Some(snapshots) = job.snapshots.take() {
+                snapshots.take();
+            }
+            job.snaps_taken();
+            job
+        });
+        wait_snapshots();
+        let mut job = taker.join().unwrap();
+        job.snaps_taken();
+        let state = STATE.lock().unwrap();
+        assert_eq!(state.snaps_handed, state.snaps_taken);
     }
 
     // The queue state machine (hand_over, the thread, wait_idle against

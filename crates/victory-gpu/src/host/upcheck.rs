@@ -964,6 +964,69 @@ mod tests {
         each_reads_its_own(256 << 10, 0x8888, std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"));
     }
 
+    /// Two CPU-owned copies to the same bytes and a GPU read behind each,
+    /// in one title list: each read must see its own copy. Port of
+    /// trustno1-coder/VIctory-NVIDIA PR #874's probe for issue #844
+    /// (makmatvey, thegonsalez1; GPL-3.0). Copies of more than 8 MiB go at
+    /// their place in the list only with `VICTORY_COPY_ORDER=1`; run as
+    /// `VICTORY_COPY_ORDER=1 cargo test -p victory-gpu --lib -- --ignored
+    /// two_public_copies_in_the_same_list --test-threads=1`
+    /// (`COPY_PROBE_PLACED=0` with `VICTORY_COPIES_IN_PLACE=0` takes the
+    /// deferred CPU path, which shows the bug).
+    #[test]
+    #[ignore = "synthetic ordering probe on a D3D12 device, in its own process"]
+    fn two_public_copies_in_the_same_list() {
+        use crate::object::{S_OK, This, guid, slot};
+        let host = host().expect("D3D12 host");
+        let size: usize = std::env::var("COPY_PROBE_BYTES").map_or((8 << 20) + 256, |v| v.parse().expect("copy size in bytes"));
+        let placed = std::env::var("COPY_PROBE_PLACED").as_deref() != Ok("0");
+        let null = std::ptr::null();
+        let alloc_id = guid(0x6102dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24]);
+        let list_id = guid(0x5b160d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]);
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(crate::list::create_allocator(null, 0, &alloc_id, &mut allocator), S_OK);
+        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &list_id, &mut list), S_OK);
+        let source = crate::resource::test_buffer((2 * size) as u64);
+        let destination = crate::resource::test_buffer((size + 8192).max(256 << 10) as u64);
+        let (src, _) = crate::resource::buffer_bytes(source).unwrap();
+        let (dst, width) = crate::resource::buffer_bytes(destination).unwrap();
+        let shadow = crate::shadow::find(dst as u64, width).unwrap();
+        let (output, mapped) = host.shared_buffer((2 * size) as u64).unwrap();
+        let init = host.new_list().unwrap();
+        shadow.refresh(&init, dst as u64, width);
+        init.close();
+        host.execute_own(&init);
+        settle_now(WHY_SYNC);
+        let copy = slot::<extern "system" fn(This, This, u64, This, u64, u64)>(list, 0x78);
+        for v in 0..2 {
+            // SAFETY: live, disjoint and in bounds; both are written before
+            // the submission.
+            unsafe { std::ptr::write_bytes(src.add(v * size), 0x21 + 0x30 * v as u8, size) };
+            copy(list, destination, 8192, source, (v * size) as u64, size as u64);
+            let native = crate::list::host_list(list).unwrap();
+            read_out(native, &shadow, 8192, size, (&output, (v * size) as u64));
+        }
+        let native = crate::list::host_list(list).unwrap();
+        {
+            let d = native.deferred();
+            let placed_steps = d.copies.iter().filter(|s| matches!(s, Step::Placed(_))).count();
+            let cpu_steps = d.copies.iter().filter(|s| matches!(s, Step::Copy(..))).count();
+            assert_eq!((placed_steps, cpu_steps), if placed { (2, 0) } else { (0, 2) });
+        }
+        assert_eq!(slot::<extern "system" fn(This) -> i32>(list, 0x48)(list), S_OK);
+        host.execute_own(native);
+        settle_now(WHY_SYNC);
+        // SAFETY: both copies on the card have run; the mapping is live.
+        let bytes = unsafe { std::slice::from_raw_parts(mapped, 2 * size) };
+        eprintln!("SAME_LIST size={size} placed={placed} paired={} first={:#04x} second={:#04x}", shadow.carded(), bytes[0], bytes[size]);
+        let first = bytes[..size].iter().position(|&v| v != 0x21);
+        let second = bytes[size..].iter().position(|&v| v != 0x51);
+        for object in [list, allocator, source, destination] {
+            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+        }
+        assert_eq!((first, second), (None, None), "first wrong byte offsets in the two GPU reads");
+    }
+
     /// What a draw of `list` reads at `at`: comes to `out`.
     fn read_out(list: &HostList, shadow: &std::sync::Arc<Shadow>, at: usize, n: usize, out: (&ID3D12Resource, u64)) {
         shadow.refresh(list, shadow.span().0 + at as u64, n as u64);

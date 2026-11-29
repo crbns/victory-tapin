@@ -51,6 +51,18 @@ enum NodeAt {
     Memory { handle: V, byte: V, low: V, high: V, mapped: V },
 }
 
+/// What a node test found, for `VICTORY_RAY_COUNT=1` ([`super::ray_count_on`]): booleans of
+/// the lane (made only with the switch on).
+#[derive(Clone, Copy)]
+struct Note {
+    /// A box child or the triangle was hit.
+    hit: V,
+    /// The node does not decode as one ([`crate::emit::shader::RAY_ODD`]).
+    odd: V,
+    /// Every dword the test read is zero.
+    zero: V,
+}
+
 /// The ray operands, as floats.
 struct Ray {
     extent: V,
@@ -175,6 +187,7 @@ impl<'a> Lower<'a> {
             }
         };
         let zero = self.s.m.i32(0);
+        let count = super::ray_count_on();
         let gate = self.begin_guarded(guard);
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
@@ -191,11 +204,11 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let (boxes, box_note) = self.bvh_boxes(at, kind, &ray, sort, count);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let (triangle, triangle_note) = self.bvh_triangle(at, kind, &ray, count);
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
@@ -216,11 +229,103 @@ impl<'a> Lower<'a> {
             );
             results.push((phi, zero));
         }
+        if let (Some(b), Some(t)) = (box_note, triangle_note) {
+            // `VICTORY_RAY_COUNT=1`: what the lane's test found. Kinds 6 and
+            // 7 hit nothing and are odd.
+            let (no, yes) = (self.s.m.bool(false), self.s.m.bool(true));
+            let i1t = self.s.t.i1;
+            let mut joined = |x: V, y: V, z: V| {
+                let phi = self.s.m.phi(join, i1t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(x, box_end), (y, triangle_end), (z, leaf_block)]);
+                phi
+            };
+            let note = Note {
+                hit: joined(b.hit, t.hit, no),
+                odd: joined(b.odd, t.odd, yes),
+                zero: joined(b.zero, t.zero, no),
+            };
+            let mapped = match at {
+                NodeAt::Memory { mapped, .. } => mapped,
+                NodeAt::Buffer { .. } => yes,
+            };
+            self.bvh_count(mapped, note);
+        }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// `VICTORY_RAY_COUNT=1`: the lanes running this node test, and of them those on a node
+    /// without a copy of its page (`mapped` false), and of the rest those that hit, read a
+    /// node of zeros, or read one that does not decode ([`Note`]), summed over the wave; its
+    /// first lane adds the sums to its program's record of the host's buffer
+    /// ([`crate::emit::shader::SLOT_RAY_COUNT`]), a sum of 0 left out (the lanes' count always
+    /// goes in). One wave sum per count, and two to five atomic adds a wave.
+    fn bvh_count(&mut self, mapped: V, note: Note) {
+        use crate::emit::shader::{
+            RAY_CALLS, RAY_COUNT_STRIDE, RAY_HIT, RAY_ODD, RAY_UNMAPPED, RAY_ZERO, SLOT_RAY_COUNT,
+        };
+        let c = self.cur;
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let yes = self.s.m.bool(true);
+        let unmapped = self.s.m.bin(c, Bin::Xor, mapped, yes);
+        let hit = self.s.m.bin(c, Bin::And, note.hit, mapped);
+        let zero = self.s.m.bin(c, Bin::And, note.zero, mapped);
+        let odd = self.s.m.bin(c, Bin::And, note.odd, mapped);
+        let (k0, k1) = (self.s.m.i32(0), self.s.m.i32(1));
+        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+        let mut totals = Vec::with_capacity(5);
+        for (k, lanes) in [
+            (RAY_CALLS, None),
+            (RAY_HIT, Some(hit)),
+            (RAY_UNMAPPED, Some(unmapped)),
+            (RAY_ZERO, Some(zero)),
+            (RAY_ODD, Some(odd)),
+        ] {
+            let x = match lanes {
+                Some(b) => self.s.m.select(c, b, k1, k0),
+                None => k1,
+            };
+            let n = self
+                .s
+                .op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[x, sum, unsigned]);
+            totals.push((k, n));
+        }
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let gate = self.begin_guarded(Some(first));
+        let h = self.s.root_uav_handle(SLOT_RAY_COUNT);
+        let record = super::program_ray_slot() * RAY_COUNT_STRIDE * 4;
+        let (iu, add) = (self.s.m.undef(i32t), self.s.m.i32(0));
+        for (k, n) in totals {
+            let byte = self.s.m.i32(record + 4 * k);
+            let some = (k != RAY_CALLS).then(|| self.s.m.cmp(self.cur, pred::NE, n, k0));
+            let skip = self.begin_guarded(some);
+            self.s.op(
+                self.cur,
+                "atomicBinOp.i32",
+                Attr::NoUnwind,
+                i32t,
+                78,
+                &[h, add, byte, iu, iu, n],
+            );
+            self.end_guarded(skip, &[]);
+        }
+        self.end_guarded(gate, &[]);
+    }
+
+    /// The bitwise or of `words`, in the current block.
+    fn bvh_or(&mut self, words: &[V]) -> V {
+        let c = self.cur;
+        let mut any = self.s.m.i32(0);
+        for &w in words {
+            any = self.s.m.bin(c, Bin::Or, any, w);
+        }
+        any
     }
 
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the
@@ -330,9 +435,17 @@ impl<'a> Lower<'a> {
         self.split64(a)
     }
 
-    /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
-    /// current block and leaves `self.cur` at the block it ends in.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+    /// The box test ([`bvh::boxes`]): four result dwords, and with `count`
+    /// what it found ([`Note`]). Starts in the current block and leaves
+    /// `self.cur` at the block it ends in.
+    fn bvh_boxes(
+        &mut self,
+        at: NodeAt,
+        kind: V,
+        ray: &Ray,
+        sort: bool,
+        count: bool,
+    ) -> ([V; 4], Option<Note>) {
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
         let k5 = self.s.m.i32(5);
@@ -351,11 +464,13 @@ impl<'a> Lower<'a> {
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
+        let wide_any = count.then(|| self.bvh_or(&words));
         self.s.m.terminate(wide_block, Term::Br(join));
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
         // of a dword first.
         self.cur = half_block;
         let words = self.bvh_node_words(at, None, 16, 12);
+        let half_any = count.then(|| self.bvh_or(&words));
         let f32t = self.s.t.f32;
         let mut halves = Vec::with_capacity(24);
         for n in 0..24 {
@@ -415,6 +530,8 @@ impl<'a> Lower<'a> {
         );
         let mut ids = [none; 4];
         let mut distances = [infinity; 4];
+        // (`count`: whether a child was hit, and a child named whose box is not one.)
+        let (mut any_hit, mut any_odd) = (self.s.m.bool(false), self.s.m.bool(false));
         for n in 0..4 {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
@@ -447,7 +564,37 @@ impl<'a> Lower<'a> {
             };
             ids[n] = self.s.m.select(c, hit, children[n], none);
             distances[n] = self.s.m.select(c, hit, enter, infinity);
+            if count {
+                any_hit = self.s.m.bin(c, Bin::Or, any_hit, hit);
+                // A child named and not switched off (a NaN first
+                // coordinate) whose box has a NaN or is inside out.
+                let mut bad = self.s.m.bool(false);
+                for &x in bx {
+                    let nan = self.is_nan_f32(x);
+                    bad = self.s.m.bin(c, Bin::Or, bad, nan);
+                }
+                for a in 0..3 {
+                    let inverted = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
+                    bad = self.s.m.bin(c, Bin::Or, bad, inverted);
+                }
+                let live = self.s.m.bin(c, Bin::And, child, on);
+                let odd = self.s.m.bin(c, Bin::And, live, bad);
+                any_odd = self.s.m.bin(c, Bin::Or, any_odd, odd);
+            }
         }
+        let note = match (wide_any, half_any) {
+            (Some(w), Some(h)) => {
+                let i32t = self.s.t.i32;
+                let any = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(any, vec![(w, wide_block), (h, half_block)]);
+                let named = self.bvh_or(&children);
+                let all = self.s.m.bin(c, Bin::Or, any, named);
+                let k0 = self.s.m.i32(0);
+                let zero = self.s.m.cmp(c, pred::EQ, all, k0);
+                Some(Note { hit: any_hit, odd: any_odd, zero })
+            }
+            _ => None,
+        };
         if sort {
             for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
                 let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
@@ -459,17 +606,20 @@ impl<'a> Lower<'a> {
                 ids[b] = self.s.m.select(c, swap, ia, ib);
             }
         }
-        ids
+        (ids, note)
     }
 
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
-    /// four result dwords, made in the current block.
-    fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
+    /// four result dwords, and with `count` what it found ([`Note`]), made in
+    /// the current block.
+    fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray, count: bool) -> ([V; 4], Option<Note>) {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
         let id = self.bvh_node_words(at, None, 60, 1)[0];
+        // (`count`: the vertices' dwords as read.)
+        let mut read = Vec::new();
         let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
@@ -497,6 +647,9 @@ impl<'a> Lower<'a> {
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
             let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
             let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            if count {
+                read.extend_from_slice(&words);
+            }
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {
@@ -591,9 +744,26 @@ impl<'a> Lower<'a> {
         let hit = self.s.m.bin(c, Bin::And, inside, ahead);
         let miss = bvh::MISS.map(|f| self.s.m.f32(f.to_bits()));
         let out = [t, det, v, w];
-        std::array::from_fn(|n| {
+        let note = count.then(|| {
+            // Zeros: the id dword and the vertices'. Odd: a vertex
+            // coordinate that is not finite (exponent all ones).
+            let vertices = self.bvh_or(&read);
+            let all = self.s.m.bin(c, Bin::Or, vertices, id);
+            let k0 = self.s.m.i32(0);
+            let zero = self.s.m.cmp(c, pred::EQ, all, k0);
+            let exponent = self.s.m.i32(0x7F80_0000);
+            let mut odd = self.s.m.bool(false);
+            for &w in &read {
+                let e = self.s.m.bin(c, Bin::And, w, exponent);
+                let special = self.s.m.cmp(c, pred::EQ, e, exponent);
+                odd = self.s.m.bin(c, Bin::Or, odd, special);
+            }
+            Note { hit, odd, zero }
+        });
+        let results = std::array::from_fn(|n| {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
-        })
+        });
+        (results, note)
     }
 }

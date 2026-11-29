@@ -64,6 +64,7 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            "VICTORY_WAVE_WIDE_MORE",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -83,6 +84,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LANE_SPLIT",
             "VICTORY_LEGACY_MUL_EXACT",
             "VICTORY_MINMAX_EXACT",
+            "VICTORY_COMPARISON_FILTER_FIX",
+            "VICTORY_FMAC_ACC_MODIFIERS",
             "VICTORY_MASK_PHI_SAME",
             "VICTORY_EXCHANGE_JOIN",
             // tn1 64d4931b's LDS switches (`victory_shader::emit::lower`).
@@ -106,6 +109,17 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // The switches that edit a few programs key those programs apart
+        // (`host_shader`), not the build: said once here.
+        let retouch = victory_shader::retouch::settings();
+        if retouch.any() {
+            tracing::info!(
+                max_open = ?retouch.max_open,
+                corona = ?retouch.corona,
+                glare = ?retouch.glare,
+                "VICTORY_EXPOSURE_MAX_OPEN / VICTORY_CORONA_SCALE / VICTORY_GLARE_SCALE: the title's exposure, corona and flare-star programs are edited (`docs/findings-2026-11.md`)"
+            );
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
@@ -120,6 +134,16 @@ fn build() -> [u8; 32] {
     // it is on, so that the translations cached without it are still served.
     if victory_shader::emit::view_remap() {
         hash.update(b"VICTORY_VIEW_REMAP=1");
+    }
+    // Whether cube samples with a cube array's face operand sample their slice
+    // (`VICTORY_CUBE_ARRAYS=1`, XFlawless1/VIctory ed1e0645): only while it is on, likewise.
+    if victory_shader::emit::cube_arrays_on() {
+        hash.update(b"VICTORY_CUBE_ARRAYS=1");
+    }
+    // Whether node tests count what they find (`VICTORY_RAY_COUNT=1`, `crate::raycount`): only
+    // while it is on, likewise.
+    if victory_shader::emit::ray_count_on() {
+        hash.update(b"VICTORY_RAY_COUNT=1");
     }
     *hash.finalize().as_bytes()
 }
@@ -156,9 +180,70 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // The container's name as run logs give it (the first 16 digits), for the settings that
+    // name programs: `VICTORY_LDS_BOUNDS_EXEMPT` (Kemerd/VIctory-NVIDIA-RT #14).
+    let name = blake3::hash(container).to_hex();
+    let translate = |c: &[u8]| {
+        // (`c` is `container`, here or from the cache's input.)
+        let hash = &name;
+        let _ = victory_shader::emit::take_cube_samples();
+        let _ = victory_shader::retouch::take_outcome();
+        let shader = victory_shader::emit::with_program(&hash, || victory_shader::emit::translate(c));
+        // The switchable edits of a few programs (`victory_shader::retouch`: the exposure's
+        // reach, the coronas, the flare stars), said where the program is translated.
+        if let Some(o) = victory_shader::retouch::take_outcome() {
+            match o.refused {
+                None => tracing::info!(hash = &hash[..16], program = o.program, edit = %o.edit, "program edited by a switch"),
+                Some(why) => tracing::warn!(
+                    hash = &hash[..16],
+                    program = o.program,
+                    edit = %o.edit,
+                    why,
+                    "program left as it is: the switch's edit does not fit its code"
+                ),
+            }
+        }
+        // The probe for upstream issue #720: cube samples whose face operand is a cube
+        // array's (8 x slice + face), which sample slice 0's +X face unless
+        // `VICTORY_CUBE_ARRAYS=1`. Logged where the program is translated, not served.
+        let cubes = victory_shader::emit::take_cube_samples();
+        if cubes.array + cubes.constant_layer > 0 {
+            tracing::info!(
+                hash = &hash[..16],
+                arrays = cubes.array,
+                constant_slice = cubes.constant_layer,
+                cubes = cubes.plain,
+                other = cubes.other,
+                other_maker = cubes.other_maker.unwrap_or(""),
+                sampled = victory_shader::emit::cube_arrays_on(),
+                "cube-array samples (8 x slice + face): sampled by slice with VICTORY_CUBE_ARRAYS=1, else slice 0's +X face"
+            );
+        } else if cubes.other > 0 {
+            tracing::debug!(hash = &hash[..16], other = cubes.other, maker = cubes.other_maker.unwrap_or(""), "cube samples whose face operand is made otherwise: taken as cubes");
+        }
+        shader.map_err(|e| e.to_string())
+    };
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => {
+            let mut key = build();
+            // A program left without the LDS bounds is keyed apart, only while that is so:
+            // the switches change those few programs' translations, not the others'.
+            if victory_shader::emit::lds_bounds_exempt(&name) {
+                let mut hash = blake3::Hasher::new();
+                hash.update(&key);
+                hash.update(b"VICTORY_LDS_BOUNDS_EXEMPT");
+                key = *hash.finalize().as_bytes();
+            }
+            // Likewise a program a switch of `victory_shader::retouch` edits, by the switch's
+            // value (`VICTORY_EXPOSURE_MAX_OPEN`, `VICTORY_CORONA_SCALE`, `VICTORY_GLARE_SCALE`).
+            if let Some(tag) = victory_shader::retouch::key(&name) {
+                let mut hash = blake3::Hasher::new();
+                hash.update(&key);
+                hash.update(tag.as_bytes());
+                key = *hash.finalize().as_bytes();
+            }
+            cached(cache, &key, container, translate)
+        }
         None => translate(container),
     }
 }

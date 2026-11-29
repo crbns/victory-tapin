@@ -174,10 +174,12 @@ fn fill() {
         }
         let mut made = false;
         if more_shared && let Some((buffer, data)) = host.shared_buffer_now(SIZE) {
+            crate::vram::resource(&buffer, crate::vram::Kind::BuffersAhead, 0);
             SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
             made = true;
         }
         if more_card && let Some(buffer) = host.uav_buffer(SIZE) {
+            crate::vram::resource(&buffer, crate::vram::Kind::BuffersAhead, 0);
             CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
             made = true;
         }

@@ -203,7 +203,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
-    if shot_due(n) {
+    if shot_due(n) || crate::livery::catch_due(n) {
         return true;
     }
     if !capturing() {
@@ -244,6 +244,14 @@ fn capturing() -> bool {
 /// or not, is added to `shots.txt` in the folder as
 /// `<file>\t<lines joined by " | ">`, to grep.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    // The lime catcher (`VICTORY_LIME_CATCH`): a find is saved apart.
+    if crate::livery::look_for_lime(n, width, height, pitch, bgra, rows).is_some() {
+        save_as(&format!("lime-{n}"), width, height, pitch, bgra, rows);
+    }
+    if !shot_due(n) && crate::livery::catch_due(n) && !capturing() {
+        // Read back for the catcher alone: nothing else to save.
+        return;
+    }
     if shot_due(n) {
         let secs = SHOT_SECONDS.load(std::sync::atomic::Ordering::Relaxed);
         let name = format!("shot-{secs:05}s-frame-{n}");

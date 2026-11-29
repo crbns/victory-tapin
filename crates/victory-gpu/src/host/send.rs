@@ -146,6 +146,17 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
+    memory_new(host, size)
+}
+
+/// A one-off upload when the spare pool and the pooled path cannot supply
+/// memory: still the submission's own, so later prepares cannot change what
+/// its GPU copies read (tn1 PR #874, `VICTORY_COPY_ORDER`).
+fn memory_unpooled(host: &Host, size: u64) -> Option<Memory> {
+    memory_new(host, size.max(256).next_multiple_of(256))
+}
+
+fn memory_new(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -191,11 +202,25 @@ const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    take_inner(host, dirty, true)
+}
+
+/// As [`take`], with every run a buffer copy (no pairs, no compute pass): for
+/// the one-sided host copies of `VICTORY_COPY_ORDER` (tn1 PR #874), which are
+/// no unordered-access destinations. Falls back to memory of its own when
+/// the pool has none.
+pub(super) fn take_copies(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    take_inner(host, dirty, false)
+}
+
+fn take_inner(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], pairs: bool) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
+    if pairs {
+        pass(host)?;
+    }
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let short = |&(a, b): &(usize, usize)| pairs && short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
@@ -211,7 +236,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let memory = if pairs { memory(host, at)? } else { memory(host, at).or_else(|| memory_unpooled(host, at))? };
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -322,8 +347,49 @@ impl Own {
         }
     }
 
+    /// Puts `bytes` where the sends hold offset `at` of the `copy`th copy of
+    /// `dirty` (as given to [`take_copies`]), over what was taken from its
+    /// CPU side. Whether a run held them whole (one does when `[at, at +
+    /// len)` is inside one of the copy's joined ranges); nothing is written
+    /// otherwise. For `VICTORY_COPY_ORDER`'s rewrites (`crate::shadow::Rewrite`).
+    pub(super) fn patch(&self, copy: usize, at: usize, bytes: &[u8]) -> bool {
+        let Some(place) = self.copies.get(copy).and_then(|c| patch_at(&c.runs, at, bytes.len())) else {
+            return false;
+        };
+        // SAFETY: inside the memory, which holds every run (`take_inner`);
+        // the list that reads it has not gone to the queue yet.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.memory.data + place) as *mut u8, bytes.len()) };
+        true
+    }
+
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+/// Of [`Own::patch`]: where in the memory a run of `runs` (offset in the
+/// copy, in the memory, bytes) holds offsets `[at, at + len)` of the copy
+/// whole.
+fn patch_at(runs: &[(usize, u64, usize)], at: usize, len: usize) -> Option<usize> {
+    let &(a, to, _) = runs.iter().find(|&&(a, _, n)| a <= at && at + len <= a + n)?;
+    Some(to as usize + (at - a))
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::patch_at;
+
+    /// A rewrite lands at its place in the run that holds it; one that a
+    /// run holds only in part, or none, is not written.
+    #[test]
+    fn a_rewrite_goes_where_its_run_was_taken_to() {
+        // runs [32, 96) at 0 and [200, 216) at 64 in the memory
+        let runs = [(32, 0, 64), (200, 64, 16)];
+        assert_eq!(patch_at(&runs, 32, 64), Some(0));
+        assert_eq!(patch_at(&runs, 40, 8), Some(8));
+        assert_eq!(patch_at(&runs, 204, 12), Some(68));
+        assert_eq!(patch_at(&runs, 90, 10), None, "past its run");
+        assert_eq!(patch_at(&runs, 100, 4), None, "in no run");
     }
 }

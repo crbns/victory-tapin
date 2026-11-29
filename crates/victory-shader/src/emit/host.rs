@@ -630,6 +630,9 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
+    /// A root UAV over a zeroed raw buffer of these dwords, read back after
+    /// the view UAVs ([`Host::dispatch`] only).
+    Uav(u32),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -867,7 +870,7 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -996,6 +999,9 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F cube-array SRV of one level (face size, cubes, texels of each cube's faces
+    /// in turn; XFlawless1/VIctory ed1e0645).
+    CubeArray(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F 3D texture SRV (width, height, depth, texels x fastest).
     Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1219,10 +1225,11 @@ impl Host {
                         dev.CreateShaderResourceView(&tex, None, at);
                         keep.push(tex);
                     }
-                    View::Texture(..) | View::Cube(..) => {
+                    View::Texture(..) | View::Cube(..) | View::CubeArray(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
                             View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                            View::CubeArray(n, cubes, t) => (n, n, t, 6 * cubes, 1),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1272,7 +1279,7 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
-                        let cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        let mut cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
                             ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -1283,9 +1290,17 @@ impl Host {
                                 },
                             },
                         };
+                        if let View::CubeArray(_, cubes, _) = *v {
+                            cube.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+                            cube.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV {
+                                MipLevels: 1,
+                                NumCubes: cubes,
+                                ..Default::default()
+                            };
+                        }
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            matches!(v, View::Cube(..) | View::CubeArray(..)).then_some(&cube as *const _),
                             at,
                         );
                         keep.push(tex);
@@ -1495,6 +1510,21 @@ impl Host {
                             list.SetComputeRootConstantBufferView(*param, va);
                         }
                         keep.push(b);
+                    }
+                    Root::Uav(n) => {
+                        let bytes = u64::from(*n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )?;
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, *n, rb));
                     }
                 }
             }

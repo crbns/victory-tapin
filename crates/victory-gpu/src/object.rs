@@ -80,6 +80,14 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
     refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }
 
+/// The references held on one of our objects now (diagnostics:
+/// `crate::depthtrace`).
+#[cfg(windows)]
+pub(crate) fn references(this: This) -> u32 {
+    // SAFETY: `this` is one of our objects, not freed yet.
+    unsafe { &*this }.refs.load(Ordering::Relaxed)
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

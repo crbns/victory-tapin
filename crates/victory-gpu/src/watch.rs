@@ -59,6 +59,12 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        // (Under the journal's lock, as the note: [`plan_still_clean`].)
+        if plan_tracked() {
+            plan_bump(page);
+        }
+        // `VICTORY_REFRESH_DIRTY`: the dirty-range planner's log (host/dirty.rs).
+        crate::host::dirty::noted(page);
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -96,6 +102,16 @@ static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 
 fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// The number of the latest asking (or note of ours) so far: a page the
+/// journal notes later has a higher one ([`written_since`]). r34,
+/// `VICTORY_POLLED_CHECK`: taken when a refresh is decided, to tell a title
+/// write that came after it from one the decision should have seen.
+pub(crate) fn asking_now() -> u64 {
+    // (Read with the journal held: a note under way is in, or above.)
+    let _j = journal();
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A title-memory range whose changed pages another subsystem needs to read.
@@ -383,6 +399,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        plan_count(Planned::Kernel, 1);
         if let Some(at) = in_ask {
             ASK_ONCE[2].fetch_add(1, Ordering::Relaxed);
             ASK_ONCE[3].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -476,6 +493,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
+    ahead_moved();
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -623,6 +641,7 @@ pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
+        ahead_moved();
     }
 }
 
@@ -756,6 +775,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     }
     j.kept = !ahead.is_empty();
     j.ahead = ahead;
+    ahead_moved();
 }
 
 /// [`ask_rest`] holding all memory, as before `VICTORY_ASK_HOLD_PAGES`
@@ -764,7 +784,9 @@ fn ask_rest_all(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
     let mut ahead = {
         let mut j = journal_mut();
-        std::mem::take(&mut j.ahead)
+        let ahead = std::mem::take(&mut j.ahead);
+        ahead_moved();
+        ahead
     };
     let mut written = Vec::new();
     for &(start, end) in ranges {
@@ -789,6 +811,7 @@ fn ask_rest_all(ranges: &[(usize, usize)]) {
     }
     j.kept = !ahead.is_empty();
     j.ahead = ahead;
+    ahead_moved();
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -798,6 +821,7 @@ pub(crate) fn ask_once_end() {
     if j.kept {
         j.kept = false;
         j.ahead.clear();
+        ahead_moved();
     }
 }
 
@@ -896,6 +920,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    plan_count(Planned::Writes, 1);
     // (The guards' lock as taken from here is ours, not the title's.)
     let _ours = Ours::now();
     // Guarding asks Windows about the pages and protects them: a lazy view
@@ -976,6 +1001,63 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// r33 (`VICTORY_CARD_PROTECT`, review finding 1): what of `[start, end)`
+/// may have been written after the asking `now` (a [`writes`] answer's
+/// number), looked at with nothing reset: the kernel's write-watch bits as
+/// they stand, and the journal's notes above `now`, read with the range
+/// held (an asking that reset the bits notes its answer before it lets go).
+/// Bytes read before this call and found [`Since::quiet`] are as they were
+/// at that asking.
+pub(crate) fn written_since(start: usize, end: usize, now: u64) -> Since {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if first >= last {
+        return Since { kernel: Some(Vec::new()), noted: Vec::new() };
+    }
+    let _range = Asking::hold(first, last);
+    let kernel = {
+        let mut count = (last - first) * PAGE / KERNEL_PAGE;
+        let mut found = vec![0usize; count];
+        let mut granularity = 0;
+        // SAFETY: the answer buffer holds `count` entries; no flag: the bits
+        // stay as they are.
+        let failed = unsafe {
+            GetWriteWatch(0, (first * PAGE) as *const _, (last - first) * PAGE, found.as_mut_ptr().cast(), &mut count, &mut granularity)
+        } != 0;
+        (!failed).then(|| {
+            found.truncate(count);
+            found
+        })
+    };
+    let noted = journal().written.range(first..last).filter(|&(_, &w)| w > now).map(|(&p, _)| p).collect();
+    Since { kernel, noted }
+}
+
+/// [`written_since`]'s answer.
+pub(crate) struct Since {
+    /// Addresses of 4 KiB pages the kernel says written since its last
+    /// reset; `None` if it would not say (not write-watched memory).
+    kernel: Option<Vec<usize>>,
+    /// Pages ([`PAGE`]) the journal noted after the asking.
+    noted: Vec<usize>,
+}
+
+impl Since {
+    /// Whether nothing of `[lo, hi)` was written after the asking, as far as
+    /// is known: `false` when it cannot be told (memory neither write-watched
+    /// nor known by its bits).
+    pub(crate) fn quiet(&self, lo: usize, hi: usize) -> bool {
+        if self.noted.iter().any(|&p| p * PAGE < hi && lo < (p + 1) * PAGE) {
+            return false;
+        }
+        match &self.kernel {
+            Some(pages) => !pages.iter().any(|&a| a < hi && lo < a + KERNEL_PAGE),
+            // (Guarded view memory: a write takes its bits before it lands.)
+            None => published(lo, hi),
+        }
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -999,6 +1081,221 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+}
+
+/// Whether a "nothing new" answer of a host copy's is kept and given again
+/// while nothing that went into it changed (`VICTORY_REFRESH_PLAN=1`; off by
+/// default, and then nothing below is counted, kept or asked).
+///
+/// The submission's one asking ([`ask_once`]) already asks the kernel once
+/// for all its ranges; what stayed dear is the checks: some 5,100 a frame in
+/// the world, 2.7 microseconds each (the journal's lock shared by up to eight
+/// threads, its walk, the copy's three locks), and most of them of copies
+/// nothing wrote since the last check (r26: 4,268 of 5,154 known to copy
+/// nothing). With the plan a copy keeps its last "nothing new"
+/// (`shadow::PlanKept`) with the plan's stamp, and the next check of a range
+/// inside it is answered from that alone if:
+/// - no page of the range was noted written in the journal since the stamp
+///   (every note goes through `Journal::note`, which stamps its page here:
+///   an asking's answer, our own writes ([`wrote`]), landings
+///   ([`landed_beside`]));
+/// - the copy's `copied`, `ranged` and `pending` did not change (every lock
+///   of them but a look counts, `shadow::Counted`): its own refreshes, shader
+///   writes declared and landed, placed copies, restores;
+/// - and the range is still answered from the journal: inside a range of the
+///   asking that stands now, or known by its bits ([`published`]), as the
+///   full check requires. Remaps and guards opened take bits away and end
+///   the asking where needed; so does anything that ends the asking.
+///
+/// A kept answer is the full check's own: with those unchanged the full
+/// check reads the same values and gives the same answer.
+pub(crate) fn plan_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_REFRESH_PLAN").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_REFRESH_PLAN=1: host copies keep their 'nothing new' answers while nothing that went into them changed");
+        }
+        on
+    });
+    #[cfg(test)]
+    let on = on || PLAN_FORCED.load(Ordering::SeqCst);
+    on
+}
+
+/// Tests: the plan on without the switch.
+#[cfg(test)]
+pub(crate) static PLAN_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether what can change a kept answer is counted: with the plan, and
+/// always in tests (so that a test that turns the plan on finds nothing
+/// another test changed without counting).
+pub(crate) fn plan_tracked() -> bool {
+    cfg!(test) || plan_on() || crate::host::dirty::tracked()
+}
+
+/// The plan's stamps: one per page noted written, in order.
+static PLAN_STAMP: AtomicU64 = AtomicU64::new(0);
+/// The latest stamp of each page, by page number modulo their number (pages
+/// that share one count each other's notes: a kept answer lost, never a
+/// note missed).
+const PLAN_PAGES: usize = 1 << 18;
+static PLAN_PAGE: [AtomicU64; PLAN_PAGES] = [const { AtomicU64::new(0) }; PLAN_PAGES];
+/// The same per piece of [`PLAN_PIECE`] pages (2 MiB), for long ranges.
+const PLAN_PIECE: usize = 32;
+const PLAN_PIECES: usize = 1 << 14;
+static PLAN_PIECE_STAMP: [AtomicU64; PLAN_PIECES] = [const { AtomicU64::new(0) }; PLAN_PIECES];
+/// Ranges of up to this many pages are looked at page by page.
+const PLAN_FEW: usize = 64;
+
+/// Page `page` is noted written. Under the journal's lock, so a check that
+/// reads the journal either sees the note or took its stamp before this one.
+fn plan_bump(page: usize) {
+    let stamp = PLAN_STAMP.fetch_add(1, Ordering::SeqCst) + 1;
+    PLAN_PAGE[page % PLAN_PAGES].fetch_max(stamp, Ordering::SeqCst);
+    PLAN_PIECE_STAMP[page / PLAN_PIECE % PLAN_PIECES].fetch_max(stamp, Ordering::SeqCst);
+}
+
+/// The stamp a check takes before it reads the journal: a note made after
+/// that is above it.
+pub(crate) fn plan_stamp() -> u64 {
+    PLAN_STAMP.load(Ordering::SeqCst)
+}
+
+/// Whether no page of `[first, last)` (page numbers) was noted written
+/// since `stamp`.
+fn plan_quiet(first: usize, last: usize, stamp: u64) -> bool {
+    if last <= first {
+        return true;
+    }
+    if last - first <= PLAN_FEW {
+        return (first..last).all(|page| PLAN_PAGE[page % PLAN_PAGES].load(Ordering::SeqCst) <= stamp);
+    }
+    let (a, b) = (first / PLAN_PIECE, (last - 1) / PLAN_PIECE);
+    // (Longer than the table: not looked at, and never kept.)
+    b - a < PLAN_PIECES && (a..=b).all(|piece| PLAN_PIECE_STAMP[piece % PLAN_PIECES].load(Ordering::SeqCst) <= stamp)
+}
+
+/// Counted at every change of the journal's `ahead` (under its lock).
+static AHEAD_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// The journal's `ahead` changed; called with the journal held.
+fn ahead_moved() {
+    if plan_tracked() {
+        AHEAD_MOVED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// This thread's copy of the journal's `ahead` as of an [`AHEAD_MOVED`]
+    /// count, by start, with the furthest end up to each.
+    static AHEAD_SEEN: std::cell::RefCell<(u64, Vec<(usize, usize)>, Vec<usize>)> =
+        const { std::cell::RefCell::new((u64::MAX, Vec::new(), Vec::new())) };
+}
+
+/// Whether a range of the journal's `ahead` holds pages `[first, last)`, as
+/// [`nothing_new`] asks, without the journal's lock while `ahead` is as last
+/// seen on this thread.
+fn plan_covered(first: usize, last: usize) -> bool {
+    AHEAD_SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.0 != AHEAD_MOVED.load(Ordering::SeqCst) {
+            let j = journal();
+            // (No change while the journal is held: this count is `ahead`'s.)
+            let moved = AHEAD_MOVED.load(Ordering::SeqCst);
+            let mut ranges = j.ahead.clone();
+            drop(j);
+            ranges.sort_unstable();
+            let mut reach = Vec::with_capacity(ranges.len());
+            let mut furthest = 0;
+            for &(_, b) in &ranges {
+                furthest = furthest.max(b);
+                reach.push(furthest);
+            }
+            *seen = (moved, ranges, reach);
+        }
+        // The ranges that begin at or before `first`: one of them ends at or
+        // after `last`.
+        let i = seen.1.partition_point(|&(a, _)| a <= first);
+        i > 0 && seen.2[i - 1] >= last
+    })
+}
+
+/// Whether a "nothing new" answer for `[start, end)` found with the journal
+/// as of `stamp` still stands as far as the journal goes ([`plan_on`]): no
+/// page of it noted written since, and it is answered from the journal now.
+pub(crate) fn plan_still_clean(start: usize, end: usize, stamp: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // Coverage first, then the stamps: a writer notes its pages before it
+    // publishes their bits, so a note that lands between the two checks is
+    // seen by the second one (review of r30's planner: the other order let a
+    // note + publish between them pass a stale answer).
+    (published(start, end) || plan_covered(first, last)) && plan_quiet(first, last, stamp)
+}
+
+/// Whether [`nothing_new`] of `[start, end)` would be answered from the
+/// journal now: its blocks known by their bits, or inside a range of the
+/// asking that stands (`VICTORY_REFRESH_DIRTY`, host/dirty.rs; with no
+/// journal lock while `ahead` is as last seen on this thread).
+pub(crate) fn plan_answered(start: usize, end: usize) -> bool {
+    published(start, end) || plan_covered(start / PAGE, end.div_ceil(PAGE))
+}
+
+/// What the plan's line counts.
+#[derive(Clone, Copy)]
+pub(crate) enum Planned {
+    /// Write-watch kernel calls (GetWriteWatch).
+    Kernel,
+    /// [`writes`] calls: questions about written pages, the journal's or
+    /// the kernel's answer.
+    Writes,
+    /// "Nothing new" checks answered from a kept answer: clean-range checks
+    /// avoided.
+    Kept,
+    /// Checks made in full.
+    Looked,
+    /// Of those, found as they were (and kept).
+    Clean,
+    /// Host copies' refreshes (`Shadow::update`).
+    Refreshes,
+    /// Bytes they refreshed.
+    Bytes,
+    /// Flushes whose refreshes were looked at before the threads
+    /// (`host::lean::reuse_kept`).
+    FlushesLooked,
+    /// Refreshes left out there, before any thread was woken.
+    BeforeThreads,
+    /// Flushes left with nothing for the threads: none woken, nothing waited
+    /// for.
+    NoWake,
+}
+
+/// Since the last [`plan_line`], by [`Planned`].
+static PLANNED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Counts `n` under `what`, with the plan on.
+pub(crate) fn plan_count(what: Planned, n: u64) {
+    if plan_on() {
+        PLANNED[what as usize].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Logs the plan's counters per frame and starts again; nothing without the
+/// plan.
+pub(crate) fn plan_line(frames: f64) {
+    if !plan_on() {
+        return;
+    }
+    let c: [f64; 10] = std::array::from_fn(|i| PLANNED[i].swap(0, Ordering::Relaxed) as f64);
+    let frames = frames.max(1.0);
+    let [kernel, writes, kept, looked, clean, refreshes, bytes, flushes, before, idle] = c.map(|v| v / frames);
+    tracing::info!(
+        "refresh plan, per frame (VICTORY_REFRESH_PLAN=1): {kernel:.0} write-watch kernel calls, {writes:.0} questions about written pages; \
+         {flushes:.1} flushes looked at before the threads, {before:.0} refreshes left out there with no lock (clean-range checks avoided), \
+         {idle:.1} flushes with no thread woken; the other 'nothing new' checks: {kept:.0} answered from a kept answer, {looked:.0} made in full, \
+         {clean:.0} of them clean; {refreshes:.0} refreshes of host copies, {:.1} MB refreshed",
+        bytes / 1e6
+    );
 }
 
 impl Tracked {
@@ -2659,6 +2956,23 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+/// As [`written_since_taken`], taking [`GUARDS`] shared when
+/// `VICTORY_PORT_GUARD=1` is on (`VICTORY_FILL_TITLE_FAST=1`). Safe
+/// because blocks' `protected`, `clean` and `absent` bitsets are atomic
+/// words (`Blocks`), guarding inserts `protected` before `clean`, and
+/// opening removes `protected` before `clean`; checking `protected` first
+/// is conservative while a block transitions.
+pub(crate) fn written_since_taken_shared(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let check = |g: &Guards| {
+        (at / BLOCK..=(at + len - 1) / BLOCK)
+            .all(|b| !g.protected.contains(b) && !g.clean.contains(b) && !g.absent.contains(b))
+    };
+    if port_guard() { check(&guards_shared()) } else { check(&guards()) }
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -3341,6 +3655,41 @@ pub fn writing(at: usize, len: usize) {
     crate::descriptor::host::remapped(at, len);
 }
 
+/// For the read probe (`crate::shadow::readprobe`): calls `arm(page,
+/// protection)` for each of `pages` (4 KiB pages of title memory) whose block
+/// the guards leave as it is, with their lock held alone, so that no guard
+/// changes its protection meanwhile; `protection` is what the guards keep
+/// there (read-only while guarded, else read-write). Left out: a block's
+/// first page (the guards read a block's protection there), blocks a kernel
+/// write or an unmapping holds, blocks being opened by a fault that took no
+/// lock or told as written by one, blocks a claim holds, blocks of other
+/// memory; and every page with `VICTORY_FAULT_UNLOCKED`, whose faults change
+/// protections holding no lock. How many were left out.
+pub(crate) fn probe_arm(pages: &[usize], mut arm: impl FnMut(usize, u32)) -> usize {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
+    if unlocked() || pages.is_empty() {
+        return pages.len();
+    }
+    let g = guards();
+    let mut left = 0;
+    for &page in pages {
+        let block = page / BLOCK;
+        let held = |ranges: &[(usize, usize)]| ranges.iter().any(|&(from, to)| from <= block && block < to);
+        if page % BLOCK == 0
+            || unsettled(block, block + 1)
+            || BUSY.any(block, block + 1)
+            || held(&g.kernel)
+            || held(&g.changing)
+            || g.foreign.contains(&block)
+        {
+            left += 1;
+            continue;
+        }
+        arm(page, if g.protected.contains(block) { PAGE_READONLY } else { PAGE_READWRITE });
+    }
+    left
+}
+
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
 pub struct KernelWrite(usize, usize);
@@ -3369,6 +3718,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             }
             g.kernel.push((first, last));
         }
+        // No guard page of the read probe's there either (with the lock
+        // held: none is made in a range the guards hold for the kernel).
+        crate::shadow::readprobe::kernel_writing(at, len);
     }
     crate::descriptor::host::remapped(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
@@ -3742,8 +4094,13 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::shadow::readprobe::forget(at, len, true);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    // (After the change: a check that began after this sees it.)
+    crate::host::dirty::changed(at, len);
+    // (r33, stage 5: references of card-only ranges here are of other bytes.)
+    crate::unified::mapping_changed(at, len);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -3752,7 +4109,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::shadow::readprobe::forget(at, len, true);
     crate::texback::remapped(at, len);
+    crate::host::dirty::changed(at, len);
+    crate::unified::mapping_changed(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -3776,7 +4136,22 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::shadow::readprobe::on() {
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at).max(at.saturating_add(1)) };
+        crate::shadow::readprobe::forget(at, end - at, false);
+    }
+    if crate::host::dirty::tracked() {
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at).max(at.saturating_add(1)) };
+        crate::host::dirty::changed(at, end - at);
+    }
+    if crate::unified::protect() != crate::unified::Protect::Off || crate::unified::noting() {
+        // (r33: stage 5's references, stage 4's allocations.)
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at).max(at.saturating_add(1)) };
+        crate::unified::mapping_changed(at, end - at);
+        crate::unified::title_memory_released(at, end - at);
+    }
     crate::shadow::write_combined_freed(at, len);
+    crate::shadow::gpu_readonly_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -3806,6 +4181,69 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // it must not stay read-only.)
     open(&mut g, at, end * BLOCK);
 }
+
+/// The title decommitted or released memory of its own, `[at, at + len)`
+/// (the host call has returned and succeeded). Its pages read as zeros from
+/// now on, and again after a commit, with no write-watch bit set (Windows
+/// sets none for a decommit or a fresh commit: `docs/findings-2026-11.md`),
+/// so a host copy of write-watched memory there kept the bytes from before,
+/// and every check (the full check, kept answers, the dirty planner) said
+/// "nothing new" over them. The pages are noted written here, as our own
+/// writes are ([`wrote`]), whether or not an asking stands: the next refresh
+/// of each copy over them takes the zeros (or what the title wrote since).
+/// [`title_memory_freed`], called before the host call, cannot do it: a
+/// refresh between the two would take the old bytes again with a number
+/// above the note's.
+pub fn title_memory_decommitted(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    // A release of a big reservation: only the pages host copies cover.
+    const MOST: usize = 1 << 18;
+    let ranges: Vec<(usize, usize)> = if last - first <= MOST {
+        vec![(first, last)]
+    } else {
+        crate::shadow::spans()
+            .into_iter()
+            .map(|(start, bytes, _)| (start as usize, (start + bytes) as usize))
+            .filter(|&(a, b)| a < end && at < b)
+            .map(|(a, b)| (a.max(at) / PAGE, b.min(end).div_ceil(PAGE)))
+            .collect()
+    };
+    let mut noted = 0u64;
+    {
+        let mut j = journal_mut();
+        let now = next_asking();
+        // (As in `wrote`: what is copied from now on counts as copied after
+        // this.)
+        j.ahead_asked = j.ahead_asked.max(now);
+        for (a, b) in ranges {
+            for page in a..b {
+                j.note(page, WHOLE, now);
+                noted += 1;
+            }
+        }
+    }
+    let calls = DECOMMITTED[0].fetch_add(1, Relaxed) + 1;
+    let pages = DECOMMITTED[1].fetch_add(noted, Relaxed) + noted;
+    // (The first 16, then at powers of two: how often the title does it.)
+    if calls <= 16 || calls.is_power_of_two() {
+        tracing::info!(
+            calls,
+            pages,
+            at = format_args!("{at:#x}"),
+            len,
+            "title memory decommitted or released: its pages noted written, so host copies take the zeros (untold writes, 2026-11-28)"
+        );
+    }
+}
+
+/// Since the start: [`title_memory_decommitted`] calls, and the 64 KiB pages
+/// they noted written.
+pub(crate) static DECOMMITTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
 fn allocation_end(at: usize, inside: usize) -> usize {
@@ -3978,7 +4416,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
         EXCEPTION_POINTERS,
@@ -3999,6 +4437,22 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // `VICTORY_CPU_READ_PROBE`: a page the probe made a guard page, which
+        // Windows has given back its protection: noted, and the access is
+        // made again (a write then faults here as any other, or lands in the
+        // write watch).
+        if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION
+            && r.NumberParameters >= 2
+            // SAFETY: the context the system passes.
+            && crate::shadow::readprobe::fired(
+                r.ExceptionInformation[0],
+                r.ExceptionInformation[1],
+                unsafe { &*context },
+                ours.is_some(),
+            )
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Memory the runtime mapped lazily: mapped now, and the access is
         // made again (any access, the title's or ours).
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -4030,6 +4484,11 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // `VICTORY_CPU_READ_PROBE`: a write to a guard page of the probe's that
+        // is read-only faults as this, ahead of the guard: noted, and handled
+        // below as any write (the block's opening takes the guard off).
+        // SAFETY: the context the system passes.
+        crate::shadow::readprobe::wrote_read_only(at, unsafe { &*context }, ours.is_some());
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -5164,6 +5623,46 @@ mod tests {
         assert!(!writable(one));
         writing(one, 8);
         assert!(writable(one));
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// `VICTORY_CPU_READ_PROBE`: a page of a guarded view made a guard page
+    /// on top of its read-only protection. A read of it is a read and leaves
+    /// the block clean and guarded; a write is a write and still reaches the
+    /// copy: the guards' fault opens the block, and it is reported written at
+    /// the next asking (and the bytes are there at the other view).
+    #[test]
+    fn a_probed_guarded_page_written_by_the_title_still_reaches_the_copy() {
+        use crate::shadow::readprobe::for_tests as probe;
+        let _on = probe::on();
+        let (section, one, two) = two_views(BLOCK);
+        let page = |view: usize| view / PAGE;
+        let probed = one + 4096;
+        // (The probe leaves out a page all of whose bytes are zero.)
+        // SAFETY: a view of ours, not guarded yet.
+        unsafe { ((probed + 8) as *mut u32).write_volatile(0x1234) };
+        for view in [one, two] {
+            assert_eq!(guard(view, view + BLOCK), Some(vec![page(view)]));
+        }
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+        // Never the block's first page.
+        assert!(!probe::arm_page(one, one, BLOCK));
+        assert!(probe::arm_page(probed, one, BLOCK));
+        assert_eq!(protection(probed), probe::READ_ONLY | windows_sys::Win32::System::Memory::PAGE_GUARD);
+        assert_eq!(protection(one), probe::READ_ONLY, "the block's first page as the guards left it");
+        // SAFETY (all): a view, guarded.
+        let was = unsafe { ((probed + 8) as *const u32).read_volatile() };
+        assert_eq!(probe::faults(probed), (1, 0));
+        assert_eq!(protection(probed), probe::READ_ONLY);
+        assert!(!writable(one));
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()), "a read is no write");
+        // A write.
+        assert!(probe::arm_page(probed, one, BLOCK));
+        unsafe { ((probed + 8) as *mut u32).write_volatile(was ^ 0x5a5a) };
+        assert_eq!(probe::faults(probed), (0, 1));
+        assert!(writable(one) && writable(probed), "the guards opened it");
+        assert_eq!(unsafe { ((two + 4096 + 8) as *const u32).read_volatile() }, was ^ 0x5a5a);
+        assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "the write reaches the copy");
         drop_views(section, &[one, two], BLOCK);
     }
 
@@ -6548,5 +7047,28 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::{PLAN_FEW, PLAN_PIECE, plan_bump, plan_quiet, plan_stamp};
+
+    /// A page noted after a stamp is seen by every range that holds it,
+    /// short (page by page) and long (by pieces), and by none beside it.
+    #[test]
+    fn a_note_after_the_stamp_is_seen_in_short_and_long_ranges() {
+        // Far from what other tests note.
+        let base = 0x7000_0000_0000 / super::PAGE;
+        let stamp = plan_stamp();
+        assert!(plan_quiet(base, base + PLAN_FEW, stamp));
+        assert!(plan_quiet(base, base + 10 * PLAN_FEW, stamp));
+        let page = base + 5 * PLAN_PIECE + 3;
+        plan_bump(page);
+        assert!(!plan_quiet(page, page + 1, stamp), "the page itself");
+        assert!(!plan_quiet(base, base + 10 * PLAN_FEW, stamp), "a long range holding it");
+        assert!(!plan_quiet(page - 2, page + 2, stamp), "a short range holding it");
+        assert!(plan_quiet(page + 1, page + 4, stamp), "a short range beside it");
+        assert!(plan_quiet(page, page + 1, plan_stamp()), "a stamp taken after the note");
     }
 }

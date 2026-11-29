@@ -764,7 +764,7 @@ fn copy_texture(device: &ID3D12Device, source: &ID3D12Resource) -> Option<ID3D12
     if let Err(e) = &result {
         once!(warn, error = %e, format = from.Format.0, width = from.Width, height = from.Height, "FidelityFX frame generation: a copy texture was not made");
     }
-    result.ok().and(made)
+    result.ok().and(made).inspect(|t| crate::vram::resource(t, crate::vram::Kind::Upscaler, 0))
 }
 
 /// A host list that recorded copy `id` was submitted (in submission order,
@@ -1147,6 +1147,7 @@ fn texture_for(
     let made = unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut texture) };
     match made.ok().and(texture) {
         Some(t) => {
+            crate::vram::resource(&t, crate::vram::Kind::Upscaler, 0);
             *kept = Some((t.clone(), width, height, format));
             Some(t)
         }

@@ -2711,6 +2711,9 @@ fn texture(
     unsafe {
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATES(state as i32), None, &mut made)?
     };
+    if let Some(t) = &made {
+        crate::vram::resource(t, crate::vram::Kind::Upscaler, 0);
+    }
     made.ok_or_else(windows::core::Error::empty)
 }
 

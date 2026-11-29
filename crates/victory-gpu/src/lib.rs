@@ -19,6 +19,8 @@
 mod ambient;
 #[cfg(windows)]
 mod buffers_ahead;
+#[cfg(all(windows, test))]
+mod barread;
 #[cfg(windows)]
 mod aspect;
 // In every build for `VICTORY_SHOTS`; the rest of it with diagnostics.
@@ -42,6 +44,8 @@ mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
+#[cfg(windows)]
+mod exposure;
 /// AMD FidelityFX frame generation on our present (`VICTORY_FSR_FG`).
 #[cfg(windows)]
 pub mod fsr_fg;
@@ -70,6 +74,9 @@ mod land;
 /// The livery probe for the lime-green vehicles (`VICTORY_LIVERY_PROBE=1`).
 #[cfg(windows)]
 mod livery;
+// Reflections of glass and water from the title's probes (`VICTORY_REFLECT_FALLBACK`).
+#[cfg(windows)]
+mod reflect;
 pub mod list;
 #[cfg(windows)]
 pub mod loading;
@@ -102,6 +109,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+pub mod raycount;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
@@ -120,6 +129,11 @@ mod texture;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
+/// r33 "unified memory": the stages and their switches (`VICTORY_UNIFIED`).
+#[cfg(windows)]
+mod unified;
+#[cfg(windows)]
+pub use unified::{title_memory_allocation, use_dir as use_unified_dir};
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
@@ -128,6 +142,13 @@ mod watch;
 mod texback;
 #[cfg(windows)]
 mod texstats;
+/// What lies in the card's memory, object by object (`VICTORY_VRAM_SNAPSHOT`).
+#[cfg(windows)]
+mod vram;
+/// Who keeps depth textures alive whose title address another shares
+/// (`VICTORY_DEPTH_TRACE`).
+#[cfg(windows)]
+mod depthtrace;
 #[cfg(windows)]
 mod texfix;
 #[cfg(windows)]
@@ -158,10 +179,11 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 #[cfg(windows)]
 pub use memory::{structure_copied, structure_extent, structure_extent_from};
 #[cfg(windows)]
-pub use shadow::title_memory_write_combined;
+pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined};
 #[cfg(windows)]
 pub use watch::{
-    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
+    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_decommitted, title_memory_freed,
+    title_memory_made_real,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
     title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
     written_at_aliases as kernel_wrote_aliases,

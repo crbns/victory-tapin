@@ -210,6 +210,12 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
+        // With `VICTORY_DEPTH_PUBLISH_EARLY=1`: depth planes due drawn from
+        // their twins first, for what the work reads (the title's binding
+        // is set again before its next draw or dispatch).
+        if crate::host::depth_publish_early() {
+            host.publish_planes(None, 2);
+        }
         if work(host) {
             state.replay(host);
         }
@@ -1003,6 +1009,19 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     }
 }
 
+/// With `VICTORY_DEPTH_PUBLISH_EARLY=1`: before a title copy, clear or
+/// resolve uses `resources`, the depth plane of each whose twin the list's
+/// shaders wrote is drawn from the twin ([`crate::host::HostList::publish_planes`];
+/// the title's binding is set again before its next draw or dispatch).
+#[cfg(windows)]
+fn planes_before(list: &crate::host::HostList, resources: &[This]) {
+    if crate::host::depth_publish_early() {
+        for &resource in resources {
+            list.publish_planes(Some(resource), 1);
+        }
+    }
+}
+
 #[cfg(windows)]
 const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]
@@ -1108,6 +1127,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 crate::texture::upload(list, src, from);
             }
             // Depth textures shaders also write: what they wrote, first.
+            planes_before(list, &[dst, src]);
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
             // A destination made level by level gets its levels' memory
@@ -1270,6 +1290,7 @@ extern "system" fn copy_texture_region(
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            planes_before(list, &[src.resource]);
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1281,6 +1302,7 @@ extern "system" fn copy_texture_region(
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
+        planes_before(list, &[dst.resource]);
         list.twin_use(dst.resource, false, true);
         // The first copy into a texture of the title's: what it does not
         // write is zeros, as in a texture that was an allocation of its own
@@ -1401,10 +1423,14 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    // The exposure metering's two tiny targets, once a second in the log
+    // (what the last read-back left in the title's buffer).
+    crate::ambient::note_exposure(data.cast_const(), bytes as usize);
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
+    planes_before(list, &[src.resource]);
     list.twin_use(src.resource, false, false);
     if crate::texture::title_written(texture) {
         crate::texture::upload(list, src.resource, texture);
@@ -1478,6 +1504,7 @@ extern "system" fn resolve(
             return;
         }
         // Depth textures shaders also write: what they wrote, first.
+        planes_before(list, &[dst, src]);
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
@@ -1605,6 +1632,7 @@ extern "system" fn clear_dsv(
         const DEPTH_WRITE: u32 = 0x10;
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
+        planes_before(list, &[record.resource]);
         list.twin_use(record.resource, false, true);
         ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
@@ -2329,16 +2357,20 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
-    barrier_groups_as(this, count, crate::host::syncs::classify_groups(count, groups));
+    {
+        let plan = crate::host::syncs::classify_groups(count, groups);
+        barrier_groups_as(this, count, plan.class, plan.uavs());
+    }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
 }
 
 /// [`barrier_groups`] with the groups read at the title's call
 /// (`crate::host::syncs::classify_groups`): whether they wait for earlier
-/// work.
+/// work, and (`VICTORY_SYNC_NARROW`) the title textures to put
+/// unordered-access barriers on instead.
 #[cfg(windows)]
-pub(super) fn barrier_groups_as(this: This, count: u32, class: u8) {
+pub(super) fn barrier_groups_as(this: This, count: u32, class: u32, uavs: &[u64]) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2357,7 +2389,7 @@ pub(super) fn barrier_groups_as(this: This, count: u32, class: u8) {
         with_state_on(Some(list), this, |_, state| state.synced());
         add(C::GroupCalls, 1);
         add(C::Groups, u64::from(count));
-        list.title_wait(class, true);
+        list.title_groups(class, uavs);
     }
 }
 

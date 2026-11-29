@@ -95,10 +95,30 @@ pub(crate) fn line(video: Option<[u64; 4]>) {
     let [blocks, staging_blocks] = crate::pool::blocks_bytes();
     let free = crate::pool::texture_room();
     let card_copies = crate::shadow::live_span_bytes();
+    // (Made since the start, not alive: `crate::host::MADE` is never
+    // counted down. Run 20261128-022832 printed these 1,440 MB as if they
+    // were the card's now, and took them off "the rest". The mapped copies
+    // of write-combined title buffers alive are counted with the card
+    // copies, `crate::shadow::wc_bar_live`.)
     let mapped = [4, 5].map(|i| crate::host::MADE[i].load(Relaxed));
+    let wc = crate::shadow::wc_bar_live();
+    let cuts = crate::pool::POOL_CUTS.each_ref().map(|c| c.load(Relaxed));
+    // Alive, with the VRAM snapshot's ledger on (`VICTORY_VRAM_SNAPSHOT`):
+    // card buffers of ours that are no card copy of title memory.
+    let ours = crate::vram::live_bytes(&[
+        crate::vram::Kind::CardBuffer,
+        crate::vram::Kind::MappedCardBuffer,
+        crate::vram::Kind::Indirect,
+        crate::vram::Kind::Ambient,
+        crate::vram::Kind::BuffersAhead,
+        crate::vram::Kind::CardCopyHashes,
+        crate::vram::Kind::ViewMap,
+        crate::vram::Kind::DescriptorHeap,
+    ])
+    .map_or(String::new(), |[n, b]| format!("; alive now (VICTORY_VRAM_SNAPSHOT): {} MB in {n}", mb(b)));
     let [copies, copied] = crate::shadow::live_copies();
     let staging = crate::texture::live_staging_bytes();
-    let rest = rest_of(used, &[filled[1], others[1], tiles, free, card_copies, mapped[1]]);
+    let rest = rest_of(used, &[filled[1], others[1], tiles, free, card_copies]);
     let [queued, due, away, partly, oldest, again] = crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(|q| q.load(Relaxed));
     let alive = [crate::resource::P_ALIVE, crate::resource::P_ALIVE_BYTES].map(|i| crate::resource::PRESSURE[i].load(Relaxed));
     let waiting = crate::resource::pressured_waiting();
@@ -115,8 +135,10 @@ pub(crate) fn line(video: Option<[u64; 4]>) {
     tracing::info!(
         "texture stats (VICTORY_TEXTURE_STATS) over {:.1} s: the card {} MB in use of {} MB: textures the title fills {} MB ({}), \
          host textures the host writes (targets, depth, unordered) {} MB ({}), tiles {} MB, texture blocks {} MB of which {} MB \
-         free, card copies of title buffers {} MB, buffers the CPU maps on the card {} MB ({} made), the rest {} MB (lists, \
-         descriptor heaps, pipelines, ray structures, the swap chain and what is not counted); the PC's memory shared with the card \
+         free, card copies of title buffers {} MB (of them write-combined ones mapped on the card {} MB in {} buffers; {} not mapped \
+         for VICTORY_WC_BAR_MB ({} MB), {} of those in the PC's memory alone), the rest {} MB (lists, descriptor heaps, pipelines, \
+         ray structures, the swap chain, card buffers of ours and what is not counted; card buffers made since the start, alive or \
+         not: {} MB in {}{ours}); textures made on their own for VICTORY_POOL_MAX_KB {} ({} MB); the PC's memory shared with the card \
          {} MB in use of {} MB: host copies of title buffers {} ({} MB of title memory, each with a side there), staging {} MB, \
          blocks of staging {} MB; the queue: {queued} slots, {due} due, the oldest due written {oldest} frames ago, {away} \
          waiting for their memory, {partly} uploaded in part, {again} waiting for a look again; uploads {:.0} a second {:.1} MB/s; \
@@ -136,9 +158,16 @@ pub(crate) fn line(video: Option<[u64; 4]>) {
         mb(blocks),
         mb(free),
         mb(card_copies),
+        mb(wc[1]),
+        wc[0],
+        wc[2],
+        mb(wc[3]),
+        wc[4],
+        mb(rest),
         mb(mapped[1]),
         mapped[0],
-        mb(rest),
+        cuts[0],
+        mb(cuts[1]),
         mb(shared_used),
         mb(shared_budget),
         copies,

@@ -580,8 +580,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // The groups are read now, while the title's call has them; what they
     // say goes with the count (`crate::host::syncs::classify_groups`).
-    let class = crate::host::syncs::classify_groups(count, groups);
-    front(this).put(BARRIER_GROUPS, &[u64::from(count) | u64::from(class) << 32]);
+    // (`VICTORY_SYNC_NARROW`: and the title textures for unordered-access
+    // barriers, after the count.)
+    let plan = crate::host::syncs::classify_groups(count, groups);
+    let word = u64::from(count) | u64::from(plan.class) << 32;
+    let uavs = plan.uavs();
+    if uavs.is_empty() {
+        front(this).put(BARRIER_GROUPS, &[word]);
+    } else {
+        front(this).put_with(BARRIER_GROUPS, &[word], &[bytes_of(uavs.as_ptr(), uavs.len())]);
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -761,7 +769,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups_as(list, n as u32, (w[0] >> 32) as u8),
+            BARRIER_GROUPS => super::barrier_groups_as(list, n as u32, (w[0] >> 32) as u32, &w[1..]),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

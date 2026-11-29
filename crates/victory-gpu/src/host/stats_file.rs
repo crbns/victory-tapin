@@ -42,6 +42,14 @@
 //! legacy barrier calls naming buffers), `sync_recorded` (waits for all
 //! earlier work recorded for them), `sync_merged`, `sync_skipped`, then ours:
 //! `sync_state_moves`, `sync_clamp_passes`, `sync_place_waits`, `sync_cuts`.
+//!
+//! After those, the refresh work by buffer class (empty unless
+//! `VICTORY_CLASS_METER=1`, `crate::shadow::classmeter`): per class
+//! (`bar_ro`, `bar_rw`, `card`, `guarded`, `pc`, `unwatched`, `window`,
+//! `placed`) and per frame `cm_<class>_cand`, `_clean`, `_mb`, `_ms`,
+//! `_back_mb`, `_wait_ms`, `_air`; then `cm_texture_cand`, `cm_texture_ms`,
+//! the flushes, what was written under flight, the card memory charged by
+//! class (MB now) and the cap fallbacks since the start.
 
 use std::io::Write;
 
@@ -83,7 +91,14 @@ impl StatsFile {
             }
         };
         let mut out = std::io::BufWriter::new(file);
-        let _ = writeln!(out, "{HEADER},{},{}", super::cardmeter::columns(), super::syncs::columns());
+        let _ = writeln!(
+            out,
+            "{HEADER},{},{},{},{}",
+            super::cardmeter::columns(),
+            super::syncs::columns(),
+            crate::shadow::classmeter::columns(),
+            crate::shadow::readprobe::columns()
+        );
         let _ = out.flush();
         tracing::info!("VICTORY_STATS: frame stats to {shown}");
         Some(StatsFile { out, start: std::time::Instant::now() })
@@ -132,6 +147,10 @@ fn line(seconds: f64, frame_ms: &mut [f64], row: &Row) -> String {
     line.push_str(&super::cardmeter::fields_of(row.metered));
     line.push(',');
     line.push_str(&super::syncs::fields());
+    line.push(',');
+    line.push_str(&crate::shadow::classmeter::fields());
+    line.push(',');
+    line.push_str(&crate::shadow::readprobe::fields());
     line
 }
 
@@ -144,7 +163,13 @@ mod tests {
     #[test]
     fn rows_match_the_header() {
         assert_eq!(HEADER.split(',').count(), 24);
-        let header = format!("{HEADER},{},{}", super::super::cardmeter::columns(), super::super::syncs::columns());
+        let header = format!(
+            "{HEADER},{},{},{},{}",
+            super::super::cardmeter::columns(),
+            super::super::syncs::columns(),
+            crate::shadow::classmeter::columns(),
+            crate::shadow::readprobe::columns()
+        );
         let meter_end = 24 + super::super::cardmeter::columns().split(',').count();
         let columns = header.split(',').count();
         assert!(header.split(',').all(|c| c == c.trim() && !c.is_empty()));

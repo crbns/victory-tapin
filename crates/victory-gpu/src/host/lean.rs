@@ -434,13 +434,285 @@ static POLLED: [[AtomicU64; 2]; POLLS] = [const { [const { AtomicU64::new(0) }; 
 pub(super) fn polled(by: Poll, shadow: &crate::shadow::Shadow, address: usize, len: usize) -> bool {
     let cell = &POLLED[by as usize];
     cell[0].fetch_add(1, Ordering::Relaxed);
+    // `VICTORY_POLLED_CHECK=1` (r34): one check in [`polled_every`], with the
+    // asking as of the decision, taken before it.
+    let asked = polled_check().then(polled_due).unwrap_or(false).then(crate::watch::asking_now);
     if !crate::shadow::refresh_split() {
-        return shadow.nothing_new(address, len);
+        let nothing = shadow.nothing_new(address, len);
+        if nothing && let Some(asked) = asked {
+            check_polled(by, Left::Checked, shadow, address, len, asked);
+        }
+        return nothing;
     }
     let began = std::time::Instant::now();
     let nothing = shadow.nothing_new(address, len);
     cell[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if nothing && let Some(asked) = asked {
+        check_polled(by, Left::Checked, shadow, address, len, asked);
+    }
     nothing
+}
+
+/// `VICTORY_REFRESH_PLAN=1`: before a flush hands anything to the threads,
+/// the refreshes `(copy, from, to)` whose "nothing new" a kept answer gives
+/// (`Shadow::plan_reuse`: atomics, no lock) are taken out here, on this
+/// thread, as the full check would have taken them out; the rest keep their
+/// order and go on as before (the full check, then the refresh). Returns how
+/// many were taken out. With `VICTORY_POLLED_CHECK=1` each is compared with
+/// title memory as a polled one is.
+pub(super) fn reuse_kept(by: Poll, refreshes: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> usize {
+    let all = refreshes.len();
+    let check = polled_check();
+    // This runs on the submitting thread, so the check reads (title memory and
+    // the copy, which may sit in card memory the CPU reads slowly) only one
+    // kept answer in [`polled_every`]: run 20261128-124907 checked every one
+    // here and refreshes took 123 ms a frame instead of 12.
+    refreshes.retain(|(shadow, from, to)| {
+        let asked = (check && polled_due()).then(crate::watch::asking_now);
+        let kept = shadow.plan_reuse(*from, *to - *from);
+        if kept && let Some(asked) = asked {
+            check_polled(by, Left::Kept, shadow, *from, *to - *from, asked);
+        }
+        !kept
+    });
+    let taken = all - refreshes.len();
+    crate::watch::plan_count(crate::watch::Planned::FlushesLooked, 1);
+    crate::watch::plan_count(crate::watch::Planned::BeforeThreads, taken as u64);
+    taken
+}
+
+/// `VICTORY_POLLED_CHECK=1` (diagnostic, off by default; the review of 28
+/// November, A4/B3): a range left without a refresh as "nothing new" (by
+/// the full check, [`polled`]; by a kept answer, [`reuse_kept`]; or by the
+/// dirty planner, `host::dirty`) is compared with title memory anyway: the
+/// first 256 bytes of each 64 KiB of it.
+///
+/// r34: a difference is not always a missed write (run 20261128-203028:
+/// some 105 ranges a frame differed, the same copies and the same rate as
+/// run 20261128-124907 without the planner; most were mapped shader-written
+/// copies, `bar_rw`, whose shader writes stay on the card). Each one is
+/// judged ([`Verdict`]):
+/// - the copy's bytes there are the card's own (shader writes or card copies
+///   kept on the card, ranges shaders of a submission in the air write,
+///   card-only ranges, runs the card copied itself:
+///   `Shadow::holds_other_bytes`): nothing to say of title writes;
+/// - title memory was written after the decision (the kernel's write-watch
+///   bits as they stand, the guards' bits, or a journal note above the
+///   asking as of the decision: `watch::written_since`): the next
+///   submission's asking finds it, and the refresh then takes it;
+/// - else: a missed write, said (`warn`).
+///
+/// Only one range in [`polled_every`] is looked at: on the submitting thread
+/// a check of every one read card memory the CPU reads slowly at some 3,000
+/// ranges a frame (run 20261128-203028: 45 ms a frame in the planner's time;
+/// run 20261128-124907: 123 ms of refreshes).
+pub(super) fn polled_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_POLLED_CHECK").is_some_and(|v| v == "1"));
+    #[cfg(test)]
+    let on = on || POLLED_FORCED.load(Ordering::SeqCst) != 0;
+    on
+}
+
+/// Tests: the check on, looking at one range in this many (0: the switch).
+#[cfg(test)]
+pub(super) static POLLED_FORCED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_POLLED_CHECK_EVERY=<n>`: one range left out in `n` is looked at
+/// (default 64; 1: every one, as before r34).
+pub(super) fn polled_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_POLLED_CHECK_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(64)
+    });
+    #[cfg(test)]
+    let every = match POLLED_FORCED.load(Ordering::SeqCst) {
+        0 => every,
+        n => n,
+    };
+    every
+}
+
+/// Whether this range left out is one [`polled_every`] says to look at.
+pub(super) fn polled_due() -> bool {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(polled_every())
+}
+
+/// What left a range without a refresh.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Left {
+    /// The full check ([`polled`]).
+    Checked,
+    /// A kept answer ([`reuse_kept`]).
+    Kept,
+    /// The dirty planner's certificate (`host::dirty`).
+    Planner,
+}
+
+/// A difference, judged (see [`polled_check`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Verdict {
+    /// The copy holds the card's own bytes there.
+    Card,
+    /// Title memory was written after the decision.
+    After,
+    /// Neither: a write nothing told of, or one the decision should have seen.
+    Missed,
+}
+
+/// The polled check's counts, since the last line: looked at, their
+/// nanoseconds, differences by [`Verdict`], and the planner's own: its
+/// skips whose title bytes changed since the certificate was made (by
+/// verdict: after, missed).
+#[derive(Clone, Copy)]
+pub(super) enum Pc {
+    Looked,
+    Ns,
+    Card,
+    After,
+    Missed,
+    PrintAfter,
+    PrintMissed,
+}
+
+const PCS: usize = Pc::PrintMissed as usize + 1;
+static PC: [AtomicU64; PCS] = [const { AtomicU64::new(0) }; PCS];
+/// Missed writes the check found since the start (warned at the first 32,
+/// then at powers of two).
+static PC_MISSED_ALL: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn pc_add(c: Pc, n: u64) {
+    PC[c as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Tests: the counts since the start ([`pc_line`] takes them).
+#[cfg(test)]
+pub(super) fn pc_get(c: Pc) -> u64 {
+    PC[c as usize].load(Ordering::Relaxed)
+}
+
+/// Judges a difference found at title `[at, at + n)` of `shadow`, decided
+/// with the journal as of asking `asked` ([`crate::watch::asking_now`]).
+pub(super) fn judge(shadow: &crate::shadow::Shadow, at: usize, n: usize, asked: u64) -> Verdict {
+    if shadow.holds_other_bytes(at, at + n) {
+        return Verdict::Card;
+    }
+    judge_title(at, n, asked)
+}
+
+/// [`judge`] of a title change alone (the planner's fingerprints: whatever
+/// the copy holds): written after the decision, or missed.
+pub(super) fn judge_title(at: usize, n: usize, asked: u64) -> Verdict {
+    if crate::watch::written_since(at, at + n, asked).quiet(at, at + n) { Verdict::Missed } else { Verdict::After }
+}
+
+/// The samples' places in `[address, address + len)`: its first bytes, then
+/// the first of each 64 KiB block after (each up to 256 bytes, cut to it).
+pub(super) fn samples(address: usize, len: usize) -> impl Iterator<Item = (usize, usize)> {
+    const SAMPLE: usize = 256;
+    const STEP: usize = 64 << 10;
+    let end = address.saturating_add(len);
+    std::iter::successors(Some(address), move |&at| Some((at - at % STEP) + STEP))
+        .take_while(move |&at| at < end)
+        .map(move |at| (at, SAMPLE.min(end - at)))
+}
+
+/// A fingerprint of title memory's samples of `[address, address + len)`
+/// ([`samples`]): the planner's certificate keeps one with
+/// `VICTORY_POLLED_CHECK`, and a skip whose fingerprint differs had title
+/// bytes change while its certificate stood. `None` if a sample cannot be
+/// read.
+pub(super) fn title_print(address: usize, len: usize) -> Option<u64> {
+    let mut title = [0u8; 256];
+    let mut print = 0x9e37_79b9_7f4a_7c15u64 ^ len as u64;
+    for (at, n) in samples(address, len) {
+        if !crate::host::read_into(at as *const u8, &mut title[..n]) {
+            return None;
+        }
+        for chunk in title[..n].chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            print = (print ^ u64::from_le_bytes(word)).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        }
+    }
+    Some(print)
+}
+
+/// Says a missed write found by the check (first 32, then powers of two).
+pub(super) fn say_missed(by: Poll, left: Left, how: &'static str, shadow: &crate::shadow::Shadow, at: usize, address: usize, len: usize) {
+    let n = PC_MISSED_ALL.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 32 || n.is_power_of_two() {
+        let by = match by {
+            Poll::Front => "front",
+            Poll::Barrier => "barrier",
+            Poll::One => "one",
+            Poll::Ahead => "ahead",
+            Poll::Landed => "landed",
+        };
+        tracing::warn!(
+            n,
+            by,
+            left = ?left,
+            how,
+            copy = shadow.id(),
+            address = format_args!("{at:#x}"),
+            range = format_args!("{address:#x}+{len:#x}"),
+            "a refresh left out as \"nothing new\" left a copy behind a title write nothing told of (VICTORY_POLLED_CHECK): a missed write"
+        );
+    }
+}
+
+/// The check of one range left out (see [`polled_check`]); `asked`: the
+/// asking as of the decision. Returns the verdict of the first sample that
+/// differs, `None` if none does.
+pub(super) fn check_polled(by: Poll, left: Left, shadow: &crate::shadow::Shadow, address: usize, len: usize, asked: u64) -> Option<Verdict> {
+    let began = std::time::Instant::now();
+    pc_add(Pc::Looked, 1);
+    let (mut title, mut held) = ([0u8; 256], [0u8; 256]);
+    let mut verdict = None;
+    for (at, n) in samples(address, len) {
+        if crate::host::read_into(at as *const u8, &mut title[..n]) && shadow.held_into(at as u64, &mut held[..n]) && held[..n] != title[..n] {
+            let v = judge(shadow, at, n, asked);
+            pc_add(
+                match v {
+                    Verdict::Card => Pc::Card,
+                    Verdict::After => Pc::After,
+                    Verdict::Missed => Pc::Missed,
+                },
+                1,
+            );
+            if v == Verdict::Missed {
+                say_missed(by, left, "the copy differs from title memory", shadow, at, address, len);
+            }
+            verdict = Some(v);
+            break;
+        }
+    }
+    pc_add(Pc::Ns, began.elapsed().as_nanos() as u64);
+    verdict
+}
+
+/// Logs the polled check's counts per frame and starts again; nothing when
+/// off.
+pub(super) fn pc_line(frames: f64) {
+    if !polled_check() {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let c: [f64; PCS] = std::array::from_fn(|i| PC[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let v = |what: Pc| c[what as usize];
+    tracing::info!(
+        "polled check, per frame (VICTORY_POLLED_CHECK=1, one in {}): {:.0} ranges left out looked at in {:.3} ms; differing from title memory: {:.2} MISSED, {:.1} written after the decision (the next asking takes them), {:.1} the card's own bytes (shader writes or card copies kept on the card, ranges in the air, card-only, the card's own copies); planner's skips whose title bytes changed under a standing certificate: {:.2} MISSED, {:.2} written after the decision",
+        polled_every(),
+        v(Pc::Looked),
+        v(Pc::Ns) / 1e6,
+        v(Pc::Missed),
+        v(Pc::After),
+        v(Pc::Card),
+        v(Pc::PrintMissed),
+        v(Pc::PrintAfter),
+    );
 }
 
 /// What made a flush of refreshes happen.

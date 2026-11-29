@@ -53,7 +53,8 @@ static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 /// The title's own memory, for [`XMemGetWorkingSetStatistics`] under
 /// `VICTORY_XMEM_USED=title`: physical pages it holds now (count), and bytes
 /// it committed through [`XMemVirtualAlloc`] since the start (frees are not
-/// taken off: an upper bound).
+/// taken off: an upper bound; `VICTORY_XMEM_USED_LIVE=1` counts [`LIVE`]
+/// instead).
 static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
 static TITLE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -74,6 +75,218 @@ fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
     pages.saturating_mul(PAGE).saturating_add(committed).min(process)
 }
 
+/// Whether `VICTORY_XMEM_USED=title` counts the title's virtual memory by
+/// what of it is committed now ([`LIVE`]: distinct ranges, a page committed
+/// twice counted once, taken off when decommitted or released) instead of
+/// every commit's requested size since the start ([`TITLE_COMMITTED`], never
+/// taken off: over a run it can approach the process's whole use, the cap,
+/// and the title reads that as being near its limit; code review
+/// 2026-11-28). `VICTORY_XMEM_USED_LIVE=1`; off by default (it changes
+/// what the title is told). Without `VICTORY_XMEM_USED=title` it changes
+/// nothing the title sees; the ranges are kept and logged all the same.
+fn used_live() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_XMEM_USED_LIVE").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// Host pages: what a commit or decommit covers is rounded out to them.
+const HOST_PAGE: usize = 4096;
+
+/// Distinct ranges `[start, end)` of committed title virtual memory, in
+/// host pages, and their bytes.
+#[derive(Default, Debug)]
+struct LiveRanges {
+    ranges: BTreeMap<usize, usize>,
+    bytes: usize,
+}
+
+impl LiveRanges {
+    const fn new() -> Self {
+        LiveRanges { ranges: BTreeMap::new(), bytes: 0 }
+    }
+
+    /// `[start, end)` is committed now (some of it may have been already):
+    /// the bytes newly counted.
+    fn add(&mut self, start: usize, end: usize) -> usize {
+        if end <= start {
+            return 0;
+        }
+        // Every range overlapping or touching it, joined into one.
+        let touching: Vec<(usize, usize)> =
+            self.ranges.range(..=end).rev().take_while(|&(_, &b)| b >= start).map(|(&a, &b)| (a, b)).collect();
+        let (mut s, mut e, mut old) = (start, end, 0);
+        for (a, b) in touching {
+            self.ranges.remove(&a);
+            (s, e) = (s.min(a), e.max(b));
+            old += b - a;
+        }
+        self.ranges.insert(s, e);
+        let added = (e - s) - old;
+        self.bytes += added;
+        added
+    }
+
+    /// `[start, end)` is not committed any more (some of it may never have
+    /// been): the bytes taken off.
+    fn remove(&mut self, start: usize, end: usize) -> usize {
+        if end <= start {
+            return 0;
+        }
+        let overlapping: Vec<(usize, usize)> =
+            self.ranges.range(..end).rev().take_while(|&(_, &b)| b > start).map(|(&a, &b)| (a, b)).collect();
+        let mut gone = 0;
+        for (a, b) in overlapping {
+            self.ranges.remove(&a);
+            gone += b.min(end) - a.max(start);
+            if a < start {
+                self.ranges.insert(a, start);
+            }
+            if b > end {
+                self.ranges.insert(end, b);
+            }
+        }
+        self.bytes -= gone;
+        gone
+    }
+}
+
+/// [`LiveRanges`] behind a lock held across the host call that changes the
+/// memory (so a range freed and at once committed again by another thread
+/// is counted in the order the host did it), and its bytes, readable
+/// without the lock.
+struct LiveCommit {
+    ranges: Mutex<LiveRanges>,
+    bytes: AtomicUsize,
+}
+
+impl LiveCommit {
+    const fn new() -> Self {
+        LiveCommit { ranges: Mutex::new(LiveRanges::new()), bytes: AtomicUsize::new(0) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LiveRanges> {
+        self.ranges.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Under `ranges`: `[at, at + size)` was committed.
+    fn committed(&self, ranges: &mut LiveRanges, at: usize, size: usize) {
+        let (start, end) = host_pages(at, size);
+        ranges.add(start, end);
+        self.bytes.store(ranges.bytes, Ordering::Relaxed);
+    }
+
+    /// Under `ranges`: `[start, end)` was decommitted or released.
+    fn gone(&self, ranges: &mut LiveRanges, start: usize, end: usize) {
+        ranges.remove(start, end);
+        self.bytes.store(ranges.bytes, Ordering::Relaxed);
+    }
+}
+
+/// The title's committed virtual memory now, with `VICTORY_XMEM_USED_LIVE=1`
+/// ([`used_live`]): what [`XMemVirtualAlloc`] committed, less what the
+/// title's `VirtualFree` (and [`XMemFreeDefault`]) decommitted or released.
+static LIVE: LiveCommit = LiveCommit::new();
+
+/// The host pages holding `[at, at + size)`.
+fn host_pages(at: usize, size: usize) -> (usize, usize) {
+    let start = at & !(HOST_PAGE - 1);
+    let end = at.saturating_add(size).saturating_add(HOST_PAGE - 1) & !(HOST_PAGE - 1);
+    (start, end.max(start))
+}
+
+/// Where the allocation (the host's `VirtualAlloc` region) holding
+/// `address` ends, and where it begins, by asking the host region by
+/// region; `None`: not an allocation.
+fn allocation_span(address: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, VirtualQuery};
+    let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // SAFETY: plain data; zero is a valid value.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a sized structure; the host checks the address.
+    if unsafe { VirtualQuery(address as *const c_void, &mut info, size) } == 0 || info.State == MEM_FREE {
+        return None;
+    }
+    let base = info.AllocationBase as usize;
+    let mut end = info.BaseAddress as usize + info.RegionSize;
+    loop {
+        // SAFETY: as above.
+        if unsafe { VirtualQuery(end as *const c_void, &mut info, size) } == 0
+            || info.State == MEM_FREE
+            || info.AllocationBase as usize != base
+        {
+            return Some((base, end));
+        }
+        end = info.BaseAddress as usize + info.RegionSize;
+    }
+}
+
+/// What `VirtualFree(address, size, kind)` would take out of the committed
+/// memory (`[start, end)`); `None`: nothing (splitting or joining
+/// placeholders, or no decommit or release asked).
+fn freed_span(address: usize, size: usize, kind: u32) -> Option<(usize, usize)> {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 || kind & (MEM_DECOMMIT | MEM_RELEASE) == 0 {
+        return None;
+    }
+    if size != 0 {
+        return Some(host_pages(address, size));
+    }
+    // Size 0: a release lets go of the whole allocation; a decommit of it
+    // from `address` to its end (the whole of it, from its base).
+    let (base, end) = allocation_span(address)?;
+    Some((if kind & MEM_RELEASE != 0 { base } else { address.max(base) & !(HOST_PAGE - 1) }, end))
+}
+
+/// `VirtualFree(address, size, kind)`, with the committed memory it took
+/// out of `live` taken off after it succeeded.
+fn free_tracked(live: Option<&LiveCommit>, address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    let Some(live) = live else {
+        // SAFETY: the caller's own arguments.
+        return unsafe { VirtualFree(address, size, kind) };
+    };
+    let Some((start, end)) = freed_span(address as usize, size, kind) else {
+        // SAFETY: as above.
+        return unsafe { VirtualFree(address, size, kind) };
+    };
+    let mut ranges = live.lock();
+    // SAFETY: as above.
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 {
+        live.gone(&mut ranges, start, end);
+    }
+    ok
+}
+
+/// Requests for memory refused since the start, by reason: committing
+/// virtual memory at the host's commit limit, or for another error; a
+/// physical pages section not made; out of page numbers; committing
+/// physical pages at the commit limit, or for another error; the host heap
+/// out of memory (`XMemAllocDefault`).
+static REFUSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const REFUSED_VIRTUAL_LIMIT: usize = 0;
+const REFUSED_PHYSICAL_SECTION: usize = 2;
+const REFUSED_PAGE_NUMBERS: usize = 3;
+const REFUSED_PHYSICAL_LIMIT: usize = 4;
+const REFUSED_HEAP: usize = 6;
+
+fn refused(reason: usize) {
+    REFUSED[reason].fetch_add(1, Ordering::Relaxed);
+}
+
+/// [`REFUSED`] for the log line.
+fn refusals() -> String {
+    let [vl, vo, ps, pn, pl, po, heap] = REFUSED.each_ref().map(|r| r.load(Ordering::Relaxed));
+    format!(
+        "virtual commit at the commit limit {vl}, other error {vo}; physical section {ps}; page numbers {pn}; \
+         physical commit at the commit limit {pl}, other error {po}; host heap {heap}"
+    )
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -85,6 +298,32 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The GDK's GPU page-protection bits in `XMemVirtualAlloc`'s and
+/// `VirtualProtect`'s `protect`. A region with a read-only GPU bit
+/// (`READONLY`, `EXECUTE`, `EXECUTE_READ`) and no writable one cannot be
+/// written by shaders on the console. (`PAGE_GRAPHICS_NOACCESS`, 0x800, is
+/// left out: titles pass it on empty placeholder reservations.) From
+/// trustno1-coder/VIctory-NVIDIA pull request #1014 (Mikael Jarvinen,
+/// GPL-3.0); used by `VICTORY_GPU_RO_SKIP=1`.
+const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 = PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+/// Tells the GPU side the GPU protection the title asked for `[at, at + size)`.
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        victory_gpu::title_memory_gpu_readonly(at, size);
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 {
+        victory_gpu::title_memory_gpu_writable(at, size);
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -142,7 +381,11 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its GPU
+            // protection is noted all the same (tn1 #1014).
+            if !base.is_null() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -165,6 +408,8 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // The live commit's lock, held across the host call (`LiveCommit`).
+    let mut live = (kind & MEM_COMMIT != 0 && used_live()).then(|| LIVE.lock());
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -182,6 +427,14 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if let Some(ranges) = live.as_deref_mut()
+        && !at.is_null()
+    {
+        // (At the title's address if it gave one: the pages holding
+        // `[base, base + size)`; else the new allocation's.)
+        LIVE.committed(ranges, if base.is_null() { at as usize } else { base as usize }, size);
+    }
+    drop(live);
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -207,6 +460,12 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        // (r33, stage 4: what the call asked, for the learned list of
+        // read-free allocations; nothing unless the read probe or the
+        // redirect meter is on.)
+        if constrained {
+            victory_gpu::title_memory_allocation(at as usize, size, kind, flags, asked);
+        }
     }
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
@@ -214,6 +473,14 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
+    }
+    if !at.is_null() {
+        // A fresh reservation forgets read-only records left from a split
+        // reservation let go with length 0 (tn1 #1014).
+        if constrained {
+            victory_gpu::title_memory_gpu_writable(at as usize, size);
+        }
+        note_gpu_protection(at as usize, size, asked);
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -380,6 +647,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
     if block.is_null() {
+        refused(REFUSED_HEAP);
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
@@ -403,7 +671,19 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            // A write-watched reservation of its own (`XMemVirtualAlloc`):
+            // the GPU side is told as for the title's `VirtualFree`, before
+            // and after, since the next 32-bit allocation may get the same
+            // addresses with fresh zeros and no write-watch bit set.
+            let span = freed_span(address as usize, 0, MEM_RELEASE);
+            victory_gpu::title_memory_freed(address as usize, 0);
+            // (Committed by `XMemVirtualAlloc`: taken off the live commit.)
+            let ok = free_tracked(used_live().then_some(&LIVE), address, 0, MEM_RELEASE);
+            if ok != 0
+                && let Some((start, end)) = span
+            {
+                victory_gpu::title_memory_decommitted(start, end - start);
+            }
             return;
         }
         let user = address.cast::<u8>();
@@ -780,6 +1060,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     };
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
+        refused(REFUSED_PHYSICAL_SECTION);
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
@@ -803,6 +1084,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(first) = table.take(n) else {
         drop(table);
         // The title keeps 21 bits of a number (`FRAMES`).
+        refused(REFUSED_PAGE_NUMBERS);
         tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
         // SAFETY: checked non-null. The section goes with `section`.
         unsafe { count.write(0) };
@@ -2116,7 +2398,10 @@ fn commit(base: usize, len: usize) -> bool {
 /// `crashes.log`, since the title usually faults soon after on the null it
 /// gets; otherwise as a warning.
 fn commit_refused(len: usize, what: &str, error: std::io::Error) {
-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+    let at_limit = error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32);
+    let first = if what == "physical pages" { REFUSED_PHYSICAL_LIMIT } else { REFUSED_VIRTUAL_LIMIT };
+    refused(first + usize::from(!at_limit));
+    if at_limit {
         let mut info = PERFORMANCE_INFORMATION {
             cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
             ..Default::default()
@@ -2772,7 +3057,12 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let process = counters.PagefileUsage;
-    let own = title_own_use(TITLE_PAGES.load(Ordering::Relaxed), TITLE_COMMITTED.load(Ordering::Relaxed), process);
+    // The title's virtual memory: committed now (`VICTORY_XMEM_USED_LIVE=1`),
+    // or all it committed since the start.
+    let committed_ever = TITLE_COMMITTED.load(Ordering::Relaxed);
+    let live_commit = LIVE.bytes();
+    let committed = if used_live() { live_commit } else { committed_ever };
+    let own = title_own_use(TITLE_PAGES.load(Ordering::Relaxed), committed, process);
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
         title_used: if used_is_title() { own } else { process },
@@ -2797,7 +3087,16 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             used_mb = stats.title_used >> 20,
             process_mb = process >> 20,
             title_own_mb = own >> 20,
-            reported = if used_is_title() { "title (VICTORY_XMEM_USED=title)" } else { "process" },
+            title_pages_mb = TITLE_PAGES.load(Ordering::Relaxed).saturating_mul(PAGE) >> 20,
+            committed_since_start_mb = committed_ever >> 20,
+            live_commit_mb = live_commit >> 20,
+            live_commit_kept = used_live(),
+            refused = %refusals(),
+            reported = match (used_is_title(), used_live()) {
+                (true, true) => "title, virtual memory committed now (VICTORY_XMEM_USED=title, VICTORY_XMEM_USED_LIVE=1)",
+                (true, false) => "title, virtual memory committed since the start (VICTORY_XMEM_USED=title)",
+                (false, _) => "process",
+            },
             "the title asks how much memory it uses"
         );
     }
@@ -2838,8 +3137,19 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
-    // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    // What it takes away reads as zeros from now on, with no write-watch bit
+    // set: found before the call (a released allocation cannot be asked
+    // about after), told after it succeeded.
+    let span = freed_span(address as usize, size, kind);
+    // (What it decommits or releases is taken off the live commit after it
+    // succeeds, `VICTORY_XMEM_USED_LIVE=1`.)
+    let ok = free_tracked(used_live().then_some(&LIVE), address, size, kind);
+    if ok != 0
+        && let Some((start, end)) = span
+    {
+        victory_gpu::title_memory_decommitted(start, end - start);
+    }
+    ok
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
@@ -2857,7 +3167,11 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
     // SAFETY: the title's own arguments.
-    unsafe { VirtualProtect(address, size, protect, old) }
+    let ok = unsafe { VirtualProtect(address, size, protect, old) };
+    if ok != 0 {
+        note_gpu_protection(address as usize, size, protect);
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2988,6 +3302,81 @@ mod tests {
         assert_eq!(title_own_use(2, 4096, 1 << 30), 2 * PAGE + 4096);
         assert_eq!(title_own_use(1 << 20, 0, 1 << 30), 1 << 30, "never more than the process");
         assert_eq!(title_own_use(usize::MAX, usize::MAX, 7), 7);
+    }
+
+    /// The live commit counts a page once however often it is committed,
+    /// takes off what a decommit covers (in part of a range, splitting it),
+    /// and what a release of the whole range covers.
+    #[test]
+    fn live_ranges_count_distinct_committed_bytes() {
+        let mut r = LiveRanges::default();
+        assert_eq!(r.add(0x1_0000, 0x3_0000), 0x2_0000);
+        // Committed again, all or part: nothing more.
+        assert_eq!(r.add(0x1_0000, 0x3_0000), 0);
+        assert_eq!(r.add(0x2_0000, 0x2_1000), 0);
+        // Overlapping one end and touching: joined.
+        assert_eq!(r.add(0x2_8000, 0x4_0000), 0x1_0000);
+        assert_eq!(r.add(0x4_0000, 0x4_1000), 0x1000);
+        assert_eq!(r.ranges.len(), 1);
+        assert_eq!(r.bytes, 0x3_1000);
+        // A range apart, then one bridging both.
+        assert_eq!(r.add(0x10_0000, 0x10_2000), 0x2000);
+        assert_eq!(r.add(0x4_0000, 0x10_1000), 0xB_F000);
+        assert_eq!(r.ranges.len(), 1);
+        assert_eq!(r.bytes, 0x10_2000 - 0x1_0000);
+        // Decommitted in the middle: split in two.
+        assert_eq!(r.remove(0x5_0000, 0x6_0000), 0x1_0000);
+        assert_eq!(r.ranges.len(), 2);
+        assert_eq!(r.bytes, 0x10_2000 - 0x1_0000 - 0x1_0000);
+        // Decommitted again, or where nothing was: nothing.
+        assert_eq!(r.remove(0x5_0000, 0x6_0000), 0);
+        assert_eq!(r.remove(0x20_0000, 0x30_0000), 0);
+        // Across the gap, one end of each.
+        assert_eq!(r.remove(0x4_f000, 0x6_1000), 0x2000);
+        // Released whole: nothing left.
+        assert_eq!(r.remove(0, usize::MAX), 0x10_2000 - 0x1_0000 - 0x1_2000);
+        assert_eq!((r.bytes, r.ranges.len()), (0, 0));
+        assert_eq!(r.add(5, 5), 0);
+        assert_eq!(r.remove(5, 4), 0);
+        assert_eq!(host_pages(0x1234, 1), (0x1000, 0x2000));
+        assert_eq!(host_pages(0x1000, 0x1000), (0x1000, 0x2000));
+        assert_eq!(host_pages(0x1fff, 2), (0x1000, 0x3000));
+    }
+
+    /// With the host's own memory: a reservation committed twice over the
+    /// same pages counts once, a partial decommit comes off, a placeholder
+    /// split changes nothing, a failed free changes nothing, and a release
+    /// with size 0 takes off the whole allocation.
+    #[test]
+    fn live_commit_follows_the_hosts_memory() {
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+        let live = LiveCommit::new();
+        // SAFETY: a fresh reservation of our own.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), MIB, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!p.is_null());
+        let at = p as usize;
+        for (offset, size) in [(0, 256 << 10), (0, 256 << 10), (128 << 10, 256 << 10), (0x10, 1)] {
+            // SAFETY: inside our reservation.
+            assert!(!unsafe { VirtualAlloc((at + offset) as *const c_void, size, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+            live.committed(&mut live.lock(), at + offset, size);
+        }
+        assert_eq!(live.bytes(), 384 << 10);
+        // Decommit 64 KiB in the middle.
+        assert_ne!(free_tracked(Some(&live), (at + (64 << 10)) as *mut c_void, 64 << 10, MEM_DECOMMIT), 0);
+        assert_eq!(live.bytes(), 320 << 10);
+        // A free the host refuses (release with a size): nothing changes.
+        assert_eq!(free_tracked(Some(&live), p, 4096, MEM_RELEASE), 0);
+        assert_eq!(live.bytes(), 320 << 10);
+        // Size 0 decommit from an address inside: to the allocation's end.
+        assert_eq!(freed_span(at + (300 << 10), 0, MEM_DECOMMIT), Some((at + (300 << 10), at + MIB)));
+        assert_eq!(freed_span(at + 5, 0, MEM_RELEASE), Some((at, at + MIB)));
+        assert_eq!(freed_span(at, 4096, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), None);
+        assert_eq!(freed_span(at, 4096, 0), None);
+        // Released whole.
+        assert_ne!(free_tracked(Some(&live), p, 0, MEM_RELEASE), 0);
+        assert_eq!(live.bytes(), 0);
+        assert!(live.lock().ranges.is_empty());
+        assert_eq!(allocation_span(at), None, "released");
     }
 
     #[test]

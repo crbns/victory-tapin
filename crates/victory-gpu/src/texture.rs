@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod safe;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -975,6 +976,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         record_upload(list, resource, texture, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
+        copy.note_sent();
         return;
     }
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -1022,9 +1024,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // again if it detiles (the next list then uploads once more).
     {
         let staging = staging.clone();
+        // (And the host copy's first upload is on its way: r35's
+        // `crate::texture::safe`, `HostTexture::landed`.)
+        let sent = copy.clone();
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            sent.note_sent();
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1145,6 +1151,8 @@ impl PreludeUpload {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
+        // This submission's prelude fills the host copy.
+        self.copy.note_sent();
         // A piece handed out without its zeros that nothing detiled whole is
         // zero-filled here, before the prelude is recorded under the list's
         // states lock: `record` would make the submit thread wait for `last`

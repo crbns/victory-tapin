@@ -96,6 +96,10 @@ static TAKEN: AtomicU64 = AtomicU64::new(u64::MAX);
 /// clock, and one every [`EVERY_MS`] is taken. (An integer test for the
 /// other draws.)
 pub(crate) fn due(frame: u64) -> bool {
+    // A frame the lime catcher armed (`VICTORY_LIME_CATCH`): every draw.
+    if CATCH_FRAME.load(Ordering::Relaxed) == frame {
+        return true;
+    }
     if frame & 63 != 0 || !on() {
         return false;
     }
@@ -144,6 +148,10 @@ pub(crate) struct Places {
     pub(crate) own: (u8, u32),
     pub(crate) zones: Option<(u8, u32)>,
     pub(crate) first_paint: Option<(u8, u32)>,
+    /// Whether the shader has the decal code (it reads the 12-byte gradient
+    /// origin of the draw's table): the probe's own frames look only at
+    /// those; the lime catcher at every vehicle paint shader.
+    pub(crate) decal_code: bool,
 }
 
 /// The places of a pixel shader's decal buffers, by their element sizes (the
@@ -151,7 +159,14 @@ pub(crate) struct Places {
 /// `None` for a shader without decals. (Measured on the title's 55
 /// `PS_VehicleLiveryOn*` programs and one `LiveryOff`: exactly the 24 that
 /// sample the masks have all of these.)
+#[cfg(test)]
 pub(crate) fn places(used: &[UsedResource]) -> Option<Places> {
+    vehicle_places(used).filter(|p| p.decal_code)
+}
+
+/// As [`places`], for any of the title's vehicle paint shaders, with the
+/// decal code or not (the lime catcher looks at all of them).
+pub(crate) fn vehicle_places(used: &[UsedResource]) -> Option<Places> {
     let find = |slot: u8, stride: u32| {
         used.iter()
             .find(|u| {
@@ -165,8 +180,9 @@ pub(crate) fn places(used: &[UsedResource]) -> Option<Places> {
     // The decal code alone reads a gradient's origin (12 bytes) from the
     // draw's table: the paint shaders without it read the other buffers too
     // (the 64-byte records hold more than the decals).
-    find(1, 12)?;
+    let decal_code = find(1, 12).is_some();
     Some(Places {
+        decal_code,
         decals: find(0, 64)?,
         paints: find(0, 76)?,
         vehicles: find(0, 1580)?,
@@ -289,9 +305,9 @@ impl Buffer {
     /// Whether the host's copy holds `title` at `at`: "same", "DIFFERS"
     /// with the copy's bytes as words, "in place" (shaders read the title's
     /// own memory), "no copy".
-    fn copy(&self, at: u64, title: &[u8]) -> String {
+    fn copy(&self, at: u64, title: &[u8], label: &str, checks: &Checks) -> String {
         let copy = self.copy.get_or_init(|| {
-            crate::descriptor::host::buffer_copy(&self.view).map(|(shadow, _, _)| shadow)
+            crate::descriptor::host::buffer_copy_peek(&self.view).map(|(shadow, _, _)| shadow)
         });
         let Some(shadow) = copy else {
             return "no copy".into();
@@ -299,6 +315,14 @@ impl Buffer {
         if shadow.in_place() {
             return "in place".into();
         }
+        // Looked at again once the submission's refreshes ran ([`after_refreshes`]).
+        checks.borrow_mut().push(Check {
+            label: label.to_owned(),
+            shadow: shadow.clone(),
+            address: self.range.0 + at,
+            then: title.to_vec(),
+            held_then: shadow.held_at(self.range.0 + at, title.len()),
+        });
         match shadow.held_at(self.range.0 + at, title.len()) {
             None => "not in its copy".into(),
             Some(held) if held == title => "same".into(),
@@ -382,6 +406,7 @@ fn without_queue(line: &str) -> String {
 /// the vehicle, and prints its lines unless they are its last ones again.
 /// `view` gives the view at a place of the draw's tables, `record` the byte
 /// offset its root constants name in the world's material buffer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn probe(
     frame: u64,
     pixel: &str,
@@ -389,7 +414,14 @@ pub(crate) fn probe(
     places: &Places,
     view: &dyn Fn((u8, u32)) -> Option<View>,
     record: Option<u32>,
+    list: usize,
+    pipeline: &str,
+    chain: Option<Chain>,
+    cbvs: &str,
 ) {
+    let catching = CATCH_FRAME.load(Ordering::Relaxed) == frame;
+    let tag = if catching { "LIME CATCH" } else { "livery probe" };
+    let checks: Checks = std::cell::RefCell::new(Vec::new());
     let buffer = |place: (u8, u32)| Buffer::of(view(place));
     let (Some(own), Some(entities), Some(vehicles), Some(decals), Some(paints)) = (
         buffer(places.own),
@@ -403,8 +435,22 @@ pub(crate) fn probe(
     let Some(entity) = own.word(20) else {
         return;
     };
+    // The lime catcher: every vehicle paint draw of the frame, once per
+    // vehicle and pixel shader.
+    if catching {
+        let mut guard = CATCH_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|(at, _)| *at != frame) {
+            *guard = Some((frame, std::collections::HashSet::new()));
+        }
+        let Some((_, seen)) = guard.as_mut() else {
+            return;
+        };
+        if seen.len() >= CATCH_MOST || !seen.insert((entity, pixel.to_owned())) {
+            return;
+        }
+    }
     // One report a vehicle a frame; a bounded number of vehicles.
-    {
+    if !catching {
         let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let Some(w) = window.as_mut().filter(|w| w.frame == frame) else {
             return;
@@ -431,6 +477,7 @@ pub(crate) fn probe(
             frame,
             pixel,
             entity,
+            tag,
             "livery probe: the entity is not in the entities' buffer"
         );
         return;
@@ -444,13 +491,13 @@ pub(crate) fn probe(
     // Whether the host's copies hold what the title's memory does, of the
     // records read above: the draw's own, the entity's, the vehicle's words
     // at 200 to 215 (the bias among them) and at 876 to 939.
-    let same = |b: &Buffer, at: u64, len: usize| -> String {
+    let same = |b: &Buffer, at: u64, len: usize, label: &str| -> String {
         b.bytes(at, len)
-            .map_or_else(|| "unreadable".into(), |title| b.copy(at, &title))
+            .map_or_else(|| "unreadable".into(), |title| b.copy(at, &title, label, &checks))
     };
-    let own_copy = same(&own, 0, 68);
-    let entity_copy = same(&entities, u64::from(entity) * 48, 48);
-    let vehicle_copy = match (same(&vehicles, at + 200, 16), same(&vehicles, at + 876, 64)) {
+    let own_copy = same(&own, 0, 68, "own");
+    let entity_copy = same(&entities, u64::from(entity) * 48, 48, "entity");
+    let vehicle_copy = match (same(&vehicles, at + 200, 16, "vehicle@200"), same(&vehicles, at + 876, 64, "vehicle@876")) {
         (a, b) if a == b => a,
         (a, b) => format!("at 200: {a}, at 876: {b}"),
     };
@@ -465,7 +512,7 @@ pub(crate) fn probe(
     let zones_copy = match &zones {
         Some(z) => z.bytes(0, z.range.1.min(4096) as usize & !15).map_or_else(
             || "unreadable".into(),
-            |b| z.copy(0, &b).chars().take(12).collect::<String>(),
+            |b| z.copy(0, &b, "zones", &checks).chars().take(12).collect::<String>(),
         ),
         None => "no zones buffer".into(),
     };
@@ -493,7 +540,7 @@ pub(crate) fn probe(
         _ => None,
     };
     lines.push(format!(
-        "livery probe vehicle: pixel={pixel} entity={entity} vehicle={vehicle} first_decal={first} zone_decals={numbers:?} zones_off={off:x?} \
+        "{tag} vehicle: pixel={pixel} pipeline={pipeline} cbvs=[{cbvs}] entity={entity} vehicle={vehicle} first_decal={first} zone_decals={numbers:?} zones_off={off:x?} \
          mask_bias={} ({bias:#010x}) own_first_paint={own_paint:?} copies: own={own_copy} entity={entity_copy} vehicle={vehicle_copy} zones={zones_copy} | ramp picture, {}",
         f32::from_bits(bias),
         ramp.unwrap_or_else(|| "not found".into()),
@@ -512,7 +559,7 @@ pub(crate) fn probe(
         let flags = paints_more
             .as_ref()
             .and_then(|m| m.word(u64::from(number) * 100 + 48));
-        let copy = paints.copy(at + 16, &bytes);
+        let copy = paints.copy(at + 16, &bytes, &format!("paint {number}"), &checks);
         let copy = if copy == "same" || copy == "in place" {
             String::new()
         } else {
@@ -526,18 +573,40 @@ pub(crate) fn probe(
             flags.map_or_else(|| "?".into(), |f| format!("{f:08x}"))
         )
     };
+    // The lime catcher: the draw's own record in words (title, and whether
+    // the host's copy holds it), and the paints from the draw's first paint
+    // on (a paint shader without decals takes its body colour there).
+    if catching {
+        let words = |b: &[u8]| -> String {
+            b.chunks_exact(4)
+                .map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let own_title = own.bytes(0, 68).map_or_else(|| "unreadable".into(), |b| words(&b));
+        let mut text = String::new();
+        if let Some(first_paint) = own_paint {
+            for k in 0..8u32 {
+                text.push_str(&format!(" [{}: {}]", first_paint.wrapping_add(k), paint(first_paint.wrapping_add(k))));
+            }
+        }
+        lines.push(format!(
+            "{tag} draw: entity={entity} pixel={pixel} own record=[{own_title}] own copy {own_copy} | copies {} | paints from the draw's first paint:{text}",
+            chain.as_ref().map_or_else(|| "?".into(), Chain::kinds)
+        ));
+    }
     if first != 0 {
         for &number in numbers.iter().take(DECALS) {
             let at = (u64::from(first) + u64::from(number)) * 64;
             let Some(bytes) = decals.bytes(at, 64) else {
-                lines.push(format!("livery probe decal: entity={entity} n={number} record unreadable or past the decals' buffer"));
+                lines.push(format!("{tag} decal: entity={entity} n={number} record unreadable or past the decals' buffer"));
                 continue;
             };
             let w: Vec<u32> = bytes
                 .chunks_exact(4)
                 .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
                 .collect();
-            let copy = decals.copy(at, &bytes);
+            let copy = decals.copy(at, &bytes, &format!("decal {number}"), &checks);
             let sets = [w[4], w[5], w[7]];
             let (picture, picture_kind) = slot_text(heap, w[9]);
             let (mask_a, a_kind) = slot_text(heap, w[10]);
@@ -572,7 +641,7 @@ pub(crate) fn probe(
                 reads.push_str(" picture not its own;");
             }
             lines.push(format!(
-                "livery probe decal: entity={entity} n={number} record={:08x?} copy={copy} uv_sets=({},{}) scales=({},{},{}) \
+                "{tag} decal: entity={entity} n={number} record={:08x?} copy={copy} uv_sets=({},{}) scales=({},{},{}) \
                  sets16/20/24/28=({:08x},{:08x},{:08x},{:08x}) first_paint={} | picture {picture} | mask_a {mask_a} | mask_b {mask_b} | \
                  paints{paints_text} | reads:{}",
                 &w[..4],
@@ -599,7 +668,7 @@ pub(crate) fn probe(
     }
     let hash = std::hash::Hasher::finish(&hash);
     let now = crate::host::now_ms();
-    {
+    if !catching {
         let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let Some(w) = window.as_mut() else {
             return;
@@ -614,6 +683,846 @@ pub(crate) fn probe(
     for line in lines {
         tracing::info!(frame, "{line}");
     }
+    // What the card will read: the same records once the submission that
+    // sends this draw's list has run its refreshes ([`after_refreshes`]).
+    let checks = checks.into_inner();
+    if !checks.is_empty() || chain.is_some() {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        // (Lists never sent are dropped after a while.)
+        pending.retain(|p| frame.saturating_sub(p.frame) < 600);
+        if pending.len() < PENDING_MOST {
+            pending.push(Pending {
+                list,
+                frame,
+                entity,
+                tag,
+                pixel: pixel.to_owned(),
+                checks,
+                chain,
+            });
+        }
+        // (Under the lock, as every change of the list: see [`PENDING_ANY`].)
+        PENDING_ANY.store(!pending.is_empty(), Ordering::Release);
+    }
+}
+
+/// The bytes of a record the probe compared, to look at again once the
+/// submission's refreshes ran: its name, the host copy, the title address,
+/// the title's bytes and the copy's bytes when the draw was recorded.
+pub(crate) struct Check {
+    label: String,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    then: Vec<u8>,
+    held_then: Option<Vec<u8>>,
+}
+
+type Checks = std::cell::RefCell<Vec<Check>>;
+
+/// A probed draw's records, waiting for the submission of its list.
+struct Pending {
+    list: usize,
+    frame: u64,
+    entity: u32,
+    tag: &'static str,
+    pixel: String,
+    checks: Vec<Check>,
+    /// The draw's buffers, to resolve its colours again at submission from
+    /// title memory and from the copies.
+    chain: Option<Chain>,
+}
+
+// SAFETY: host copies are shared between threads everywhere else too
+// (`Arc<Shadow>` in the lists' steps); the probe only reads them.
+unsafe impl Send for Pending {}
+
+static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+/// Whether [`PENDING`] holds anything. Stored only with `PENDING`'s lock
+/// held, after the change, so it always says what the list holds; and
+/// [`JOBS_ANY`] the same of [`JOBS`]. One flag for both, stored after both
+/// locks were let go (as it was), lost a job queued in between: the flag
+/// went false with the job in `JOBS`, the next submission of its list
+/// skipped `after_refreshes`, and that draw's refresh never ran.
+static PENDING_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const PENDING_MOST: usize = 4096;
+
+/// Whether probed draws or refresh jobs wait for their submission
+/// ([`after_refreshes`]).
+pub(crate) fn waiting() -> bool {
+    PENDING_ANY.load(Ordering::Acquire) || JOBS_ANY.load(Ordering::Acquire)
+}
+
+/// What a check finds once the submission's refreshes ran: the copy's bytes
+/// against the title's now and when the draw was recorded.
+pub(crate) fn verdict(now: &[u8], then: &[u8], held: Option<&[u8]>) -> &'static str {
+    match held {
+        None => "not in its copy",
+        Some(held) if held == now => "same",
+        Some(held) if held == then => "record-time bytes (the title wrote since)",
+        Some(_) => "STALE",
+    }
+}
+
+/// Called by a submission once its lists' refreshes ran (`host.rs`, after the
+/// last flush), with the lists it sends (their addresses): for each probed
+/// draw of those lists, whether the host copies of its records hold the
+/// title's bytes now, which is what the card reads. One line per draw, with
+/// the records that do not match in words. One atomic load when nothing
+/// waits.
+pub(crate) fn after_refreshes(lists: &[usize]) {
+    if !waiting() {
+        return;
+    }
+    let mine = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, rest): (Vec<Pending>, Vec<Pending>) = pending.drain(..).partition(|p| lists.contains(&p.list));
+        *pending = rest;
+        PENDING_ANY.store(!pending.is_empty(), Ordering::Release);
+        mine
+    };
+    report_checks(mine);
+    // Then `VICTORY_LIVERY_REFRESH`'s copies, before the card side goes up.
+    run_jobs(lists);
+}
+
+/// The probe's lines at submission for the probed draws `mine`.
+fn report_checks(mine: Vec<Pending>) {
+    let words = |b: &[u8]| -> String {
+        b.chunks_exact(4)
+            .take(16)
+            .map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for p in mine {
+        let (mut stale, mut moved, mut same, mut fixed) = (0, 0, 0, 0);
+        let mut text = String::new();
+        for c in &p.checks {
+            let mut now = vec![0u8; c.then.len()];
+            if !crate::host::read_into(c.address as *const u8, &mut now) {
+                continue;
+            }
+            let held = c.shadow.held_at(c.address, c.then.len());
+            let v = verdict(&now, &c.then, held.as_deref());
+            match v {
+                "same" => {
+                    same += 1;
+                    if c.held_then.as_deref() != Some(&c.then[..]) {
+                        fixed += 1;
+                    }
+                    continue;
+                }
+                "STALE" => stale += 1,
+                _ => moved += 1,
+            }
+            text.push_str(&format!(
+                " | {}: {v} title=[{}] host=[{}]",
+                c.label,
+                words(&now),
+                held.as_deref().map_or_else(|| "-".into(), words)
+            ));
+        }
+        // The draw's colours resolved again now: through title memory, and
+        // through the copies, which is what the card reads.
+        let resolved = match &p.chain {
+            Some(chain) => {
+                let (title, card) = (chain.resolve(false), chain.resolve(true));
+                let mut marks = String::new();
+                if card != title {
+                    marks.push_str(" CARD DIFFERS FROM TITLE");
+                }
+                if card.paints_zero() {
+                    marks.push_str(" CARD PAINTS ZERO");
+                }
+                if title.paints_zero() {
+                    marks.push_str(" TITLE PAINTS ZERO");
+                }
+                format!(" | chain{marks}: title {} | card {} | copies {}", title.text(), card.text(), chain.kinds())
+            }
+            None => String::new(),
+        };
+        tracing::info!(
+            frame = p.frame,
+            "{} at submit: entity={} pixel={} records same={same} (differing when recorded, refreshed since={fixed}) stale={stale} title-wrote-since={moved}{resolved}{text}",
+            p.tag,
+            p.entity,
+            p.pixel
+        );
+    }
+}
+
+/// `VICTORY_LIME_CATCH=1`: the presented frames the shots read back (and
+/// every `VICTORY_LIME_CATCH_EVERY_S` seconds one more) are looked at for a
+/// lime blob; when one is found, the picture is saved as `lime-<frame>.png`
+/// and a whole later frame's vehicle paint draws are all probed (`LIME
+/// CATCH` lines), each followed by its `at submit` line.
+pub(crate) fn catch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_LIME_CATCH").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        if on {
+            tracing::info!(
+                every_s = catch_every_ms() as f64 / 1000.0,
+                "lime catcher on: read-back frames are looked at for lime; a find saves lime-<frame>.png and probes every vehicle paint draw of a later frame (VICTORY_LIME_CATCH; every_s 0: the shots' frames only)"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_LIME_CATCH_EVERY_S`: frames read back for the catcher alone
+/// (unset or 0: only the shots' own, every `VICTORY_SHOTS_EVERY_S`). Each
+/// costs a wait for the card at that present.
+fn catch_every_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_LIME_CATCH_EVERY_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(0, |s| (s.max(0.5) * 1000.0) as u64)
+    })
+}
+
+/// Whether `frame` is the one the lime catcher armed.
+pub(crate) fn catching(frame: u64) -> bool {
+    CATCH_FRAME.load(Ordering::Relaxed) == frame
+}
+
+/// The frame armed for a full probe, and what it has seen (vehicle, pixel
+/// shader).
+static CATCH_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static CATCH_SEEN: Mutex<Option<(u64, std::collections::HashSet<(u32, String)>)>> = Mutex::new(None);
+/// At most this many draws reported in a caught frame.
+const CATCH_MOST: usize = 2000;
+/// Catches in a run, and the least time between two.
+const CATCHES_MOST: u64 = 40;
+const CATCH_GAP_MS: u64 = 8000;
+
+/// Whether presented frame `n` is read back for the catcher alone. Asked
+/// more than once for a frame, it answers the same.
+pub(crate) fn catch_due(n: u64) -> bool {
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let every = catch_every_ms();
+    if every == 0 || !catch_on() {
+        return false;
+    }
+    if FRAME.load(Ordering::Relaxed) == n {
+        return true;
+    }
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + every && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        FRAME.store(n, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// A lime blob in a picture: the densest cell's count of lime samples (of
+/// 256), its place in samples (every other pixel of every other row), all
+/// lime samples, and their mean colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Blob {
+    pub(crate) densest: u32,
+    pub(crate) at: (u32, u32),
+    pub(crate) samples: u32,
+    pub(crate) mean: [u8; 3],
+}
+
+/// Whether a colour is the lime of the fault: green 150 or more, green past
+/// red by 50 and past blue by 110, red 60 or more. (Tuned on the shots of
+/// the 27-28 November runs: the lime vehicles' means are about (85-145,
+/// 180-220, 20-90); foliage, green signs and the HUD fall outside.)
+pub(crate) fn lime(r: u8, g: u8, b: u8) -> bool {
+    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+    g >= 150 && g - r >= 50 && g - b >= 110 && r >= 60
+}
+
+/// The lime blob of 8-bit RGBA or BGRA rows, if one cell of 16x16 samples
+/// (every other pixel of every other row, as the shots are saved) holds
+/// 100 lime samples or more. The top tenth (the HUD's compass and money) is
+/// left out.
+pub(crate) fn lime_blob(width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) -> Option<Blob> {
+    const CELL: usize = 16;
+    const DENSE: u32 = 100;
+    let (w, h) = ((width / 2) as usize, (height / 2) as usize);
+    let (cw, ch) = (w / CELL, h / CELL);
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    let top = h / 10;
+    let mut cells = vec![0u32; cw * ch];
+    let (mut samples, mut sum) = (0u32, [0u64; 3]);
+    for y in top..ch * CELL {
+        let Some(row) = rows.get(2 * y * pitch..) else { break };
+        for x in 0..cw * CELL {
+            let Some(p) = row.get(2 * x * 4..2 * x * 4 + 3) else { break };
+            let (r, g, b) = if bgra { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
+            if lime(r, g, b) {
+                cells[y / CELL * cw + x / CELL] += 1;
+                samples += 1;
+                sum[0] += u64::from(r);
+                sum[1] += u64::from(g);
+                sum[2] += u64::from(b);
+            }
+        }
+    }
+    // (The first of the densest cells, in reading order.)
+    let (i, &densest) = cells.iter().enumerate().max_by_key(|(i, c)| (**c, std::cmp::Reverse(*i)))?;
+    (densest >= DENSE).then(|| Blob {
+        densest,
+        at: ((i % cw * CELL) as u32, (i / cw * CELL) as u32),
+        samples,
+        mean: sum.map(|s| (s / u64::from(samples.max(1))) as u8),
+    })
+}
+
+/// Looks at presented frame `n` (the rows `capture::save` has) for lime; on
+/// a find (at most [`CATCHES_MOST`] a run, [`CATCH_GAP_MS`] apart), arms a
+/// whole later frame for a full probe and returns the blob, for
+/// `lime-<n>.png`.
+pub(crate) fn look_for_lime(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) -> Option<Blob> {
+    static CATCHES: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !catch_on() {
+        return None;
+    }
+    let blob = lime_blob(width, height, pitch, bgra, rows)?;
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if (last != 0 && now < last + CATCH_GAP_MS) || CATCHES.load(Ordering::Relaxed) >= CATCHES_MOST {
+        return None;
+    }
+    LAST.store(now.max(1), Ordering::Relaxed);
+    let caught = CATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    // The frame after the one being recorded now: a whole frame of draws.
+    let armed = crate::frame::current() + 2;
+    CATCH_FRAME.store(armed, Ordering::Relaxed);
+    tracing::info!(
+        presented = n,
+        armed,
+        caught,
+        densest = blob.densest,
+        at = ?blob.at,
+        samples = blob.samples,
+        mean = ?blob.mean,
+        "LIME CATCH: a lime blob in the presented frame; every vehicle paint draw of the armed frame is probed (VICTORY_LIME_CATCH)"
+    );
+    Some(blob)
+}
+
+/// A buffer of a vehicle paint draw as the card reads it: its host copy, and
+/// the title range (address, bytes) the draw's view reads.
+#[derive(Clone)]
+pub(crate) struct Part {
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u64,
+    /// What the draw's slot shows against the copy the view's range finds
+    /// ([`Bound`]).
+    bound: Bound,
+}
+
+/// Which copy the card reads for a part: the host descriptor in the draw's
+/// slot shows a host buffer, made when the slot was made. The review of
+/// 28 November (A4) asked whether it can be an older copy than the one the
+/// view's range finds now (`descriptor::host::buffer_copy`), which is the
+/// one the draw's binding brings up to date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// The slot shows the copy the range finds (or the slot is not known:
+    /// a root view, a table not in the view heap).
+    Same,
+    /// The slot shows another live copy of the same title memory: the part
+    /// uses that one, which is what the card reads.
+    Other,
+    /// The slot shows a host buffer that is no live copy of this memory
+    /// (one let go, or an exact copy of an off-element view).
+    Unknown,
+}
+
+/// Parts whose slot showed another copy than the range finds, and those
+/// whose shown buffer was no known copy, since the start.
+static BOUND_ELSEWHERE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+impl Part {
+    /// The part of a draw's view, with `shown`, the host resource its slot
+    /// shows. Never makes a copy (`buffer_copy_peek`).
+    fn of(view: Option<View>, shown: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>, name: &str) -> Option<Part> {
+        let (shadow, address, len) = crate::descriptor::host::buffer_copy_peek(&view?)?;
+        if shadow.in_place() {
+            return None;
+        }
+        let looked = windows::core::Interface::as_raw(&shadow.buffer) as usize;
+        let shown = shown.map(|r| windows::core::Interface::as_raw(&r) as usize);
+        let (shadow, bound) = match shown {
+            Some(raw) if raw != looked => match crate::shadow::peek_by_buffer(address, raw) {
+                Some(other) => (other, Bound::Other),
+                None => (shadow, Bound::Unknown),
+            },
+            _ => (shadow, Bound::Same),
+        };
+        if bound != Bound::Same {
+            let n = BOUND_ELSEWHERE[usize::from(bound == Bound::Unknown)].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 64 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    part = name,
+                    address = format_args!("{address:#x}"),
+                    len,
+                    bound = ?bound,
+                    used_copy = shadow.id(),
+                    "livery: BOUND COPY IS NOT THE LOOKED-UP COPY: the draw's slot shows another host buffer than the copy the view's range finds (Other: that copy is used; Unknown: no live copy of this memory has it)"
+                );
+            }
+        }
+        Some(Part { shadow, address, len, bound })
+    }
+
+    /// `len` bytes at `at` of the view, from title memory or from the copy.
+    fn bytes(&self, at: u64, len: usize, card: bool) -> Option<Vec<u8>> {
+        if at.checked_add(len as u64)? > self.len {
+            return None;
+        }
+        if card {
+            return self.shadow.held_at(self.address + at, len);
+        }
+        let mut bytes = vec![0u8; len];
+        crate::host::read_into((self.address + at) as *const u8, &mut bytes).then_some(bytes)
+    }
+
+    fn word(&self, at: u64, card: bool) -> Option<u32> {
+        self.bytes(at, 4, card).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Copies `len` bytes at `at` of the view into the copy, whatever the
+    /// write watch says (`Shadow::copy_forced`); the bytes copied.
+    fn force(&self, at: u64, len: u64, label: &str) -> usize {
+        let len = len.min(self.len.saturating_sub(at));
+        if len == 0 {
+            return 0;
+        }
+        // Whether the copy held other bytes than title memory before: what
+        // the card would have read without this refresh.
+        if let (Some(title), Some(held)) = (self.bytes(at, len as usize, false), self.bytes(at, len as usize, true))
+            && title != held
+        {
+            let n = REFRESHED[5].fetch_add(1, Ordering::Relaxed) + 1;
+            let first = title.iter().zip(&held).position(|(a, b)| a != b).unwrap_or(0);
+            let words = |b: &[u8]| -> String {
+                b[first & !3..]
+                    .chunks_exact(4)
+                    .take(8)
+                    .map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            if n <= 200 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    part = label,
+                    offset = at + first as u64,
+                    copy = self.shadow.id(),
+                    kind = %self.kind(),
+                    "livery refresh: the copy of a paint record differed from title memory at submission (VICTORY_LIVERY_REFRESH): title=[{}] card=[{}]",
+                    words(&title),
+                    words(&held)
+                );
+            }
+        }
+        // A copy shaders write: its bytes may be newer than title memory
+        // (not copied back yet); left alone unless asked.
+        if self.shadow.written() && !refresh_written() {
+            REFRESHED[4].fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        self.shadow.copy_forced((self.address + at) as usize, len as usize)
+    }
+
+    /// The copy in a few letters: `w` shaders were declared to write it,
+    /// `c` it is in the card's own memory, `p` writes not yet copied back.
+    fn kind(&self) -> String {
+        let mut k = String::new();
+        if self.shadow.written() {
+            k.push('w');
+        }
+        if self.shadow.carded() {
+            k.push('c');
+        }
+        if self.shadow.writes_pending() {
+            k.push('p');
+        }
+        match self.bound {
+            Bound::Same => {}
+            Bound::Other => k.push_str("[bound:other]"),
+            Bound::Unknown => k.push_str("[bound:unknown]"),
+        }
+        if k.is_empty() {
+            k.push('-');
+        }
+        k
+    }
+}
+
+/// The buffers a vehicle paint draw resolves its colours through (the
+/// places of [`Places`]): the draw's own record, the entities, the
+/// vehicles, the paints (three 76-byte records each) and their 100-byte
+/// records, the decals, the zones and the first-paint word.
+#[derive(Clone, Default)]
+pub(crate) struct Chain {
+    own: Option<Part>,
+    entities: Option<Part>,
+    vehicles: Option<Part>,
+    paints: Option<Part>,
+    paints_more: Option<Part>,
+    decals: Option<Part>,
+    zones: Option<Part>,
+    first_paint: Option<Part>,
+}
+
+/// What a draw's colours resolve to, read from title memory or from the
+/// host copies (what the card reads).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Resolved {
+    entity: Option<u32>,
+    vehicle: Option<u32>,
+    first_decal: Option<u32>,
+    first_paint: Option<u32>,
+    /// The colour and ramp words of the first four paints from the first
+    /// paint.
+    paints: Vec<(u32, u32)>,
+}
+
+impl Resolved {
+    /// Whether every paint read is zero (no colour bytes, ramp row 0 of
+    /// slice 0): what the lime vehicles' draws had in the catches.
+    pub(crate) fn paints_zero(&self) -> bool {
+        !self.paints.is_empty() && self.paints.iter().all(|&(c, r)| c & 0x00FF_FFFF == 0 && r & 0xFFFF == 0)
+    }
+
+    fn text(&self) -> String {
+        let paints: Vec<String> = self
+            .paints
+            .iter()
+            .map(|&(c, r)| format!("{}/{}.{}", colour_word(c), r & 0xFF, r >> 8 & 0xFF))
+            .collect();
+        format!(
+            "entity {:?} vehicle {:?} first_decal {:?} first_paint {:?} paints [{}]",
+            self.entity,
+            self.vehicle,
+            self.first_decal,
+            self.first_paint,
+            paints.join(" ")
+        )
+    }
+}
+
+impl Chain {
+    /// The chain of a draw whose tables `view` reads, at `places`.
+    pub(crate) fn of(
+        places: &Places,
+        view: &dyn Fn((u8, u32)) -> Option<View>,
+        shown: &dyn Fn((u8, u32)) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    ) -> Chain {
+        let part = |place: Option<(u8, u32)>, name: &str| place.and_then(|p| Part::of(view(p), shown(p), name));
+        Chain {
+            own: part(Some(places.own), "own"),
+            entities: part(Some(places.entities), "entities"),
+            vehicles: part(Some(places.vehicles), "vehicles"),
+            paints: part(Some(places.paints), "paints"),
+            paints_more: part(places.paints_more, "paints100"),
+            decals: part(Some(places.decals), "decals"),
+            zones: part(places.zones, "zones"),
+            first_paint: part(places.first_paint, "first_paint"),
+        }
+    }
+
+    /// The draw's entity, vehicle, first decal, first paint and its first
+    /// four paints, from title memory (`card` false) or the host copies.
+    pub(crate) fn resolve(&self, card: bool) -> Resolved {
+        let mut r = Resolved::default();
+        r.entity = self.own.as_ref().and_then(|p| p.word(20, card));
+        r.vehicle = match (&self.entities, r.entity) {
+            (Some(p), Some(e)) => p.word(u64::from(e) * 48 + 36, card).map(|w| w >> 16),
+            _ => None,
+        };
+        r.first_decal = match (&self.vehicles, r.vehicle) {
+            (Some(p), Some(v)) => p.word(u64::from(v) * 1580 + 936, card),
+            _ => None,
+        };
+        r.first_paint = self.first_paint.as_ref().and_then(|p| p.word(1024, card));
+        if let (Some(p), Some(first)) = (&self.paints, r.first_paint) {
+            for k in 0..4u64 {
+                let at = (u64::from(first) + k) * 3 * 76 + 16;
+                if let (Some(c), Some(ramp)) = (p.word(at, card), p.word(at + 4, card)) {
+                    r.paints.push((c, ramp));
+                }
+            }
+        }
+        r
+    }
+
+    /// `VICTORY_LIVERY_REFRESH=1`: at submission, the records this draw
+    /// resolves its colours through (as title memory has them now) are
+    /// copied into the host copies whatever the write watch says: the
+    /// draw's own record, its entity's, its vehicle's (1,580 bytes), the
+    /// first-paint word, 16 paints from the first paint (and their 100-byte
+    /// records), the vehicle's decals (24 records) and 16 paints from each
+    /// decal's first paint, the zones (up to 4 KiB). The bytes copied.
+    pub(crate) fn force(&self) -> usize {
+        const PAINTS: u64 = 16;
+        const DECALS: u64 = 24;
+        let mut bytes = 0;
+        if let Some(own) = &self.own {
+            bytes += own.force(0, 68, "own");
+        }
+        let entity = self.own.as_ref().and_then(|p| p.word(20, false));
+        let vehicle = match (&self.entities, entity) {
+            (Some(p), Some(e)) => {
+                bytes += p.force(u64::from(e) * 48, 48, "entity");
+                p.word(u64::from(e) * 48 + 36, false).map(|w| w >> 16)
+            }
+            _ => None,
+        };
+        let first_decal = match (&self.vehicles, vehicle) {
+            (Some(p), Some(v)) => {
+                bytes += p.force(u64::from(v) * 1580, 1580, "vehicle");
+                p.word(u64::from(v) * 1580 + 936, false)
+            }
+            _ => None,
+        };
+        let mut paint_runs = Vec::new();
+        if let Some(fp) = &self.first_paint {
+            bytes += fp.force(1024, 4, "first_paint");
+            if let Some(first) = fp.word(1024, false) {
+                paint_runs.push(first);
+            }
+        }
+        if let (Some(d), Some(first)) = (&self.decals, first_decal.filter(|&f| f != 0)) {
+            bytes += d.force(u64::from(first) * 64, DECALS * 64, "decals");
+            for n in 0..DECALS {
+                if let Some(w8) = d.word((u64::from(first) + n) * 64 + 32, false)
+                    && w8 != 0
+                    && !paint_runs.contains(&w8)
+                {
+                    paint_runs.push(w8);
+                }
+            }
+        }
+        for first in paint_runs {
+            if let Some(p) = &self.paints {
+                bytes += p.force(u64::from(first) * 3 * 76, PAINTS * 3 * 76, "paints");
+            }
+            if let Some(p) = &self.paints_more {
+                bytes += p.force(u64::from(first) * 100, PAINTS * 100, "paints100");
+            }
+        }
+        if let Some(z) = &self.zones {
+            bytes += z.force(0, 4096, "zones");
+        }
+        bytes
+    }
+
+    /// What kind of copy each part is ([`Part::kind`]), for the probe's lines.
+    pub(crate) fn kinds(&self) -> String {
+        let named = [
+            ("own", &self.own),
+            ("entities", &self.entities),
+            ("vehicles", &self.vehicles),
+            ("paints", &self.paints),
+            ("paints100", &self.paints_more),
+            ("decals", &self.decals),
+            ("zones", &self.zones),
+            ("first_paint", &self.first_paint),
+        ];
+        named
+            .iter()
+            .map(|(name, part)| match part {
+                Some(p) => format!("{name}={}", p.kind()),
+                None => format!("{name}=none"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The parts' whole views (`VICTORY_LIVERY_REFRESH=2`).
+    fn parts(&self) -> impl Iterator<Item = &Part> {
+        [&self.own, &self.entities, &self.vehicles, &self.paints, &self.paints_more, &self.decals, &self.zones, &self.first_paint]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// `VICTORY_LIVERY_REFRESH` (unset or 0: off): for every draw of a vehicle
+/// paint shader, at its submission, the host copies of the records it reads
+/// its colours through are brought up to date whatever the write watch
+/// says. 1: the records the draw resolves to ([`Chain::force`]); 2: the
+/// whole views of those buffers, each once a frame, at most
+/// [`WHOLE_MB_A_FRAME`] a frame. A test of "the card reads a stale copy of
+/// the paint records" (lime vehicles, `docs/findings-2026-11.md`).
+pub(crate) fn refresh_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = std::env::var("VICTORY_LIVERY_REFRESH").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(2);
+        if mode != 0 {
+            tracing::info!(
+                mode,
+                "vehicle paint records are copied to the card at each submission whatever the write watch says: {} (VICTORY_LIVERY_REFRESH)",
+                if mode == 1 { "the records each draw resolves to" } else { "the whole buffers, once a frame" }
+            );
+        }
+        mode
+    })
+}
+
+/// At most this many MB of whole views a frame with `VICTORY_LIVERY_REFRESH=2`.
+const WHOLE_MB_A_FRAME: u64 = 96;
+
+/// Draws refreshed, bytes copied, whole views skipped over the budget, when
+/// the last line was said, and records left alone in copies shaders write.
+/// (And records whose copy differed from title memory before the copy.)
+static REFRESHED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// `VICTORY_LIVERY_REFRESH_WRITTEN=1`: the refresh also copies over copies
+/// shaders were declared to write (by default they are left alone: their
+/// bytes may be shader results not yet in title memory).
+fn refresh_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIVERY_REFRESH_WRITTEN").is_some_and(|v| v == "1"))
+}
+
+/// Says what `VICTORY_LIVERY_REFRESH` did, every 5 s.
+fn refresh_line() {
+    let now = crate::host::now_ms();
+    let last = REFRESHED[3].load(Ordering::Relaxed);
+    if now < last + 5000 || REFRESHED[3].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    tracing::info!(
+        draws = REFRESHED[0].swap(0, Ordering::Relaxed),
+        kb = REFRESHED[1].swap(0, Ordering::Relaxed) / 1024,
+        whole_views_over_budget = REFRESHED[2].swap(0, Ordering::Relaxed),
+        left_in_shader_written_copies = REFRESHED[4].swap(0, Ordering::Relaxed),
+        differed_since_start = REFRESHED[5].load(Ordering::Relaxed),
+        bound_other_since_start = BOUND_ELSEWHERE[0].load(Ordering::Relaxed),
+        bound_unknown_since_start = BOUND_ELSEWHERE[1].load(Ordering::Relaxed),
+        "vehicle paint records copied at submission in the last 5 s (VICTORY_LIVERY_REFRESH)"
+    );
+}
+
+/// Asks `list` to bring the records of a vehicle paint draw (`chain`) up to
+/// date at its submission ([`refresh_mode`]). The submission runs it in
+/// order with the list's own steps, after the copies and refreshes the
+/// draw's binding asked for.
+pub(crate) fn refresh_draw(list: usize, chain: Chain, mode: u8) {
+    REFRESHED[0].fetch_add(1, Ordering::Relaxed);
+    let frame = crate::frame::current();
+    if mode == 1 {
+        queue_job(list, frame, Job::Chain(chain));
+        return;
+    }
+    // Each whole view once a frame, within the budget.
+    static SEEN: Mutex<Option<(u64, u64, std::collections::HashSet<(u64, u64)>)>> = Mutex::new(None);
+    let mut wanted = Vec::new();
+    {
+        let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|(at, _, _)| *at != frame) {
+            *guard = Some((frame, 0, std::collections::HashSet::new()));
+        }
+        let Some((_, spent, seen)) = guard.as_mut() else {
+            return;
+        };
+        for part in chain.parts() {
+            if !seen.insert((part.address, part.len)) {
+                continue;
+            }
+            if *spent + part.len > WHOLE_MB_A_FRAME << 20 {
+                REFRESHED[2].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            *spent += part.len;
+            wanted.push(part.clone());
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    queue_job(list, frame, Job::Whole(wanted));
+}
+
+/// What [`refresh_draw`] asks of a submission.
+enum Job {
+    Chain(Chain),
+    Whole(Vec<Part>),
+}
+
+// SAFETY: host copies are shared between threads everywhere else too
+// (`Arc<Shadow>` in the lists' steps); a job only reads title memory and
+// copies into them, as a refresh does.
+unsafe impl Send for Job {}
+
+impl Job {
+    fn run(&self) -> usize {
+        match self {
+            Job::Chain(chain) => chain.force(),
+            Job::Whole(parts) => parts.iter().map(|p| p.force(0, p.len, "whole view")).sum(),
+        }
+    }
+}
+
+/// Refresh jobs waiting for the submission of their list (its command
+/// list's address), with their frame.
+static JOBS: Mutex<Vec<(usize, u64, Job)>> = Mutex::new(Vec::new());
+/// Whether [`JOBS`] holds anything; stored only under its lock
+/// ([`PENDING_ANY`]).
+static JOBS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const JOBS_MOST: usize = 65536;
+
+fn queue_job(list: usize, frame: u64, job: Job) {
+    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if jobs.len() >= JOBS_MOST {
+        jobs.retain(|j| frame.saturating_sub(j.1) < 8);
+    }
+    if jobs.len() < JOBS_MOST {
+        jobs.push((list, frame, job));
+    }
+    JOBS_ANY.store(!jobs.is_empty(), Ordering::Release);
+}
+
+/// The refresh jobs of `lists`, run once the submission's own refreshes
+/// ran (after the probe's checks, which see what the card would have read
+/// without them). Jobs of lists never sent are dropped after 600 frames.
+fn run_jobs(lists: &[usize]) -> bool {
+    let (mine, left) = {
+        let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.is_empty() {
+            return false;
+        }
+        let now = crate::frame::current();
+        let (mine, rest): (Vec<_>, Vec<_>) = jobs.drain(..).partition(|j| lists.contains(&j.0));
+        *jobs = rest.into_iter().filter(|j| now.saturating_sub(j.1) < 600).collect();
+        JOBS_ANY.store(!jobs.is_empty(), Ordering::Release);
+        (mine, !jobs.is_empty())
+    };
+    if !mine.is_empty() {
+        let bytes: usize = mine.iter().map(|j| j.2.run()).sum();
+        REFRESHED[1].fetch_add(bytes as u64, Ordering::Relaxed);
+        refresh_line();
+    }
+    left
+}
+
+/// [`vehicle_places`] of the translated pixel shader at `key` (its address),
+/// remembered per thread: asked at every draw while
+/// `VICTORY_LIVERY_REFRESH` is on.
+pub(crate) fn vehicle_places_cached(key: usize, used: &[UsedResource]) -> Option<Places> {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<usize, Option<Places>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    KNOWN.with(|known| *known.borrow_mut().entry(key).or_insert_with(|| vehicle_places(used)))
 }
 
 #[cfg(test)]
@@ -787,5 +1696,139 @@ mod tests {
             srv(1, 64, 4),
         ];
         assert_eq!(places(&c), None);
+        // The lime catcher takes it: a vehicle paint shader without decals.
+        assert!(vehicle_places(&c).is_some_and(|p| !p.decal_code));
+        assert!(vehicle_places(&a).is_some_and(|p| p.decal_code));
+    }
+
+    /// The catcher's colour test on the lime of the shots and on colours
+    /// that are not it; a blob is a dense cell, not scattered pixels, and
+    /// the top tenth is left out.
+    #[test]
+    fn lime_is_found_in_a_dense_cell() {
+        // Lime vehicles' means in the shots, and their lit and shaded parts.
+        for (r, g, b) in [(115, 194, 47), (110, 190, 30), (145, 219, 91), (97, 188, 29), (86, 181, 27)] {
+            assert!(lime(r, g, b), "{r} {g} {b}");
+        }
+        // Foliage, grass, a green road sign, sky, grey, HUD pink and teal.
+        for (r, g, b) in [(60, 120, 40), (90, 140, 60), (30, 110, 70), (120, 170, 220), (128, 128, 128), (230, 90, 160), (40, 200, 170)] {
+            assert!(!lime(r, g, b), "{r} {g} {b}");
+        }
+        let (w, h) = (256u32, 256u32);
+        let pitch = w as usize * 4;
+        let grey = || vec![0x60u8; pitch * h as usize];
+        let paint = |rows: &mut Vec<u8>, x0: usize, y0: usize, size: usize, bgra: bool| {
+            for y in y0..y0 + size {
+                for x in x0..x0 + size {
+                    rows[y * pitch + x * 4..][..4].copy_from_slice(&if bgra { [47, 194, 115, 255] } else { [115, 194, 47, 255] });
+                }
+            }
+        };
+        let mut rows = grey();
+        assert_eq!(lime_blob(w, h, pitch, false, &rows), None);
+        // A 64x64 pixel lime square: a 32x32 sample block, whole cells.
+        paint(&mut rows, 64, 128, 64, false);
+        let blob = lime_blob(w, h, pitch, false, &rows).unwrap();
+        assert_eq!(blob.densest, 256);
+        assert_eq!(blob.mean, [115, 194, 47]);
+        assert_eq!(blob.at, (32, 64));
+        let mut rows = grey();
+        paint(&mut rows, 64, 128, 64, true);
+        assert!(lime_blob(w, h, pitch, true, &rows).is_some());
+        assert_eq!(lime_blob(w, h, pitch, false, &rows), None, "BGRA read as RGBA is not lime");
+        // Scattered lime pixels (one sample in 9): no blob.
+        let mut rows = grey();
+        for y in (0..h as usize).step_by(6) {
+            for x in (0..w as usize).step_by(6) {
+                rows[y * pitch + x * 4..][..3].copy_from_slice(&[115, 194, 47]);
+            }
+        }
+        assert_eq!(lime_blob(w, h, pitch, false, &rows), None);
+        // In the top tenth only: left out.
+        let mut rows = grey();
+        paint(&mut rows, 0, 0, 24, false);
+        assert_eq!(lime_blob(w, h, pitch, false, &rows), None);
+    }
+
+    /// What a record's copy is found to hold once the refreshes ran.
+    #[test]
+    fn a_copy_is_judged_against_the_title_now_and_then() {
+        let (now, then) = ([1u8, 2, 3, 4], [9u8, 9, 9, 9]);
+        assert_eq!(verdict(&now, &then, Some(&now)), "same");
+        assert_eq!(verdict(&now, &then, Some(&then)), "record-time bytes (the title wrote since)");
+        assert_eq!(verdict(&now, &then, Some(&[0, 0, 0, 0])), "STALE");
+        assert_eq!(verdict(&now, &then, None), "not in its copy");
+    }
+
+    /// The lime catches' draws: every paint zero (no colour, ramp row 0).
+    #[test]
+    fn paints_that_are_all_zero_are_told() {
+        let mut r = Resolved::default();
+        assert!(!r.paints_zero(), "no paints read is not zero paints");
+        r.paints = vec![(0, 0), (0xFF00_0000, 0xFFFF_0000)];
+        assert!(r.paints_zero());
+        r.paints.push((0x0000_0001, 0));
+        assert!(!r.paints_zero());
+        r.paints = vec![(0, 0x00dd)];
+        assert!(!r.paints_zero(), "a ramp row is a colour");
+    }
+
+    /// The forced copy of the livery refresh: the asked bytes of title
+    /// memory go into the copy whatever the write watch says, clipped to the
+    /// copy; and a part's records are read from either side.
+    #[test]
+    fn a_forced_copy_takes_the_titles_bytes() {
+        let title: Vec<u8> = (1..=64).collect();
+        let mut copy = vec![0u8; 64];
+        let start = title.as_ptr() as u64;
+        let shadow = crate::shadow::Shadow::unbacked(start, copy.as_mut_ptr(), 64, false);
+        assert_eq!(shadow.copy_forced(start as usize + 8, 16), 16);
+        assert_eq!(&copy[8..24], &title[8..24]);
+        assert!(copy[..8].iter().chain(&copy[24..]).all(|&b| b == 0));
+        // Past the copy's end: clipped.
+        assert_eq!(shadow.copy_forced(start as usize + 60, 16), 4);
+        assert_eq!(&copy[60..], &title[60..]);
+        let part = Part { shadow: shadow.clone(), address: start, len: 64, bound: Bound::Same };
+        assert_eq!(part.word(8, true), part.word(8, false));
+        assert_eq!(part.word(0, true), Some(0));
+        assert_eq!(part.word(0, false), Some(u32::from_le_bytes([1, 2, 3, 4])));
+        assert_eq!(part.word(62, false), None, "past the view");
+    }
+
+    /// `VICTORY_LIVERY_REFRESH` (review 2026-11-28, finding 5): a job queued
+    /// on a recording thread while a submission of other lists takes its own
+    /// is still waited for. With one flag stored after both locks were let
+    /// go, the submission could store "nothing waits" over the job's "one
+    /// waits", and the job's list then skipped `after_refreshes`.
+    #[test]
+    fn a_job_queued_during_a_submission_is_never_lost() {
+        JOBS.lock().unwrap().clear();
+        JOBS_ANY.store(false, Ordering::Release);
+        PENDING.lock().unwrap().clear();
+        PENDING_ANY.store(false, Ordering::Release);
+        const ROUNDS: usize = 4000;
+        const FIRST: usize = 1 << 40;
+        let queuer = std::thread::spawn(|| {
+            for i in 0..ROUNDS {
+                queue_job(FIRST + i, crate::frame::current(), Job::Whole(Vec::new()));
+                // No list of these is ever sent below: from here on
+                // something waits, whatever the other thread does.
+                assert!(waiting(), "a queued job was lost (round {i})");
+            }
+        });
+        let sender = std::thread::spawn(|| {
+            for _ in 0..ROUNDS {
+                after_refreshes(&[7]);
+            }
+        });
+        queuer.join().unwrap();
+        sender.join().unwrap();
+        assert_eq!(JOBS.lock().unwrap().len(), ROUNDS);
+        assert!(waiting());
+        // Their lists' submission takes them, and then nothing waits.
+        let lists: Vec<usize> = (0..ROUNDS).map(|i| FIRST + i).collect();
+        after_refreshes(&lists);
+        assert!(JOBS.lock().unwrap().is_empty());
+        assert!(!waiting());
     }
 }

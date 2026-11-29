@@ -72,6 +72,8 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
         victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+        // (r33: the learned list of read-free allocations, beside them.)
+        victory_gpu::use_unified_dir(dir.with_file_name("unified"));
         victory_gpu::shader_cache::use_shader_cache(dir);
     }
     #[cfg(not(windows))]

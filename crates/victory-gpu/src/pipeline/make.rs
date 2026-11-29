@@ -269,8 +269,64 @@ pub(super) fn builder_asked() -> bool {
     })
 }
 
+/// The title's pass that puts the air's light over the lit scene: aerial
+/// perspective, the volumetric in-scattering and the atmosphere's diffusion,
+/// with the heat haze's shimmer (`CS_IndirectApplyDiffusionInScattering_HeatHaze`,
+/// 731a39171b568298, over the tiles the title classified; the direct one,
+/// `CS_ApplyDiffusionInScattering_HeatHaze`, 2c2075d881142585, runs in a few
+/// frames only). It reads the scene colour and writes it back with the haze.
+/// The launchers name 731a3917 in `VICTORY_LEAVE_OUT` (foxhound, 2026-11-27:
+/// "smeared blocks", "a brown haze without ray-traced light"), so the far
+/// world has no haze at all: distant islands and the horizon are crisp and dark
+/// where the console fades them into bright haze (`docs/findings-2026-11.md`
+/// #7, `docs/findings-2026-11.md`). Two causes named then have fixes
+/// since, both in the launchers' set: the glass pass's depth and motion
+/// taking characters' place (`VICTORY_EARLY_DEPTH=1`, whose note names this
+/// pass), and the probes' sky light filling the air indoors and at sunset
+/// (`VICTORY_AMBIENT_AIR`).
+const HAZE: [&str; 2] = ["731a39171b568298", "2c2075d881142585"];
+const HAZE_NAME: &[u8] = b"ApplyDiffusionInScattering";
+
+/// `VICTORY_HAZE=1` (unset or anything else: as before): the haze pass
+/// ([`HAZE`]) runs even where `VICTORY_LEAVE_OUT` names it, so that the
+/// launchers' list need not change for an A/B. Said once in the log.
+fn haze_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_HAZE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                early_depth = victory_shader::emit::early_depth(),
+                "VICTORY_HAZE=1: the title's haze pass (aerial perspective, in-scattering, heat haze: {}) runs even if VICTORY_LEAVE_OUT names it{}",
+                HAZE.join(", "),
+                if victory_shader::emit::early_depth() {
+                    ""
+                } else {
+                    "; VICTORY_EARLY_DEPTH is off, so pixels behind glass may take the glass's distance (blocks)"
+                }
+            );
+        }
+        on
+    })
+}
+
+/// Whether a shader is the haze pass ([`HAZE`]): by the title's hash, or by
+/// its program's name (another build of the title, or a container from pieces
+/// the book has no record of).
+fn is_haze(s: &Shader) -> bool {
+    HAZE.iter().any(|h| s.is(h)) || (s.stage == "compute" && s.has_name(HAZE_NAME))
+}
+
+/// Whether `list` (`VICTORY_LEAVE_OUT`) names one of the pipeline's shaders,
+/// leaving aside the haze pass when `haze` ([`haze_asked`]).
+fn named_left_out(list: &[String], shaders: &[Arc<Shader>], haze: bool) -> bool {
+    shaders
+        .iter()
+        .any(|s| list.iter().any(|h| s.is(h)) && !(haze && is_haze(s)))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().iter().any(|h| s.is(h))) {
+    if !leave_out().is_empty() && named_left_out(leave_out(), shaders, haze_asked()) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
@@ -1331,6 +1387,30 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_HAZE=1` keeps the haze pass (by name or by hash) out of
+    /// `VICTORY_LEAVE_OUT` and nothing else; unset, the list decides as before.
+    #[test]
+    fn haze_runs_despite_the_leave_out_list_only_when_asked() {
+        let haze = super::super::shader("compute", b"DXBC....CS_IndirectApplyDiffusionInScattering_HeatHaze_c909c675_Wrapped haze test");
+        let other = super::super::shader("compute", b"DXBC....CS_DefragHeap_ComputeRelocations_9e6def81_Wrapped haze test");
+        assert!(is_haze(&haze));
+        assert!(!is_haze(&other));
+        let list = vec![haze.hash.clone(), other.hash.clone()];
+        let both = [haze.clone(), other.clone()];
+        // Unset: both named, both left out.
+        assert!(named_left_out(&list, std::slice::from_ref(&haze), false));
+        assert!(named_left_out(&list, std::slice::from_ref(&other), false));
+        // Asked: the haze pass runs, the other named one is still left out.
+        assert!(!named_left_out(&list, std::slice::from_ref(&haze), true));
+        assert!(named_left_out(&list, std::slice::from_ref(&other), true));
+        assert!(named_left_out(&list, &both, true));
+        // Not named: never left out.
+        assert!(!named_left_out(&[], &both, false));
+        // The title's hashes of the pass are the ones the launchers name.
+        assert!(HAZE.contains(&"731a39171b568298"));
+        assert!(HAZE.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+    }
 
     /// The heads' blend-shape map is made when the title creates its
     /// pipeline (tn1 pull request #703).

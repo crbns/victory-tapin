@@ -382,6 +382,8 @@ struct Lower<'a> {
     lds_unordered: HashSet<(usize, usize)>,
     /// LDS atomics in loops that get no meeting ([`LdsOrder::looped`], `VICTORY_LDS_LOOP_ATOMICS=1`).
     lds_looped: HashSet<(usize, usize)>,
+    /// LDS atomics in such loops that keep their meeting ([`LdsOrder::looped_kept`]).
+    lds_looped_kept: HashSet<(usize, usize)>,
     /// With `pairs`: the console waves of the group, and the first of this console wave's
     /// exchange dwords ([`Self::exchange_dword`], made in the entry block).
     pair_waves: u32,
@@ -1072,7 +1074,78 @@ pub(super) struct LdsOrder {
     /// their own meetings and the title's barriers: what comes before the loop is asked for
     /// here (nothing but atomics, back to a barrier), and what comes behind it meets first,
     /// which every thread does only once its loop is done.
+    ///
+    /// Only atomics whose order between the two host waves cannot be seen
+    /// ([`loop_atomics_independent`]; code review of 2026-11-28): with the meeting gone one host
+    /// wave may start the guest's later atomic before the other has done its earlier one, which
+    /// the console, whose wave runs each LDS instruction for all 64 lanes before the next, never
+    /// does. The programs of [`LOOP_ATOMICS_VERIFIED`] and `VICTORY_LDS_LOOP_ATOMICS=all` take
+    /// every such loop's atomics, as before.
     pub(super) looped: HashSet<(usize, usize)>,
+    /// The atomics in such loops left out of `looped` because their order can be seen (an
+    /// atomic that returns the old value, or atomics of kinds that do not commute): they keep
+    /// their meeting (counted, and named with `VICTORY_WAVE_WHY=1`).
+    pub(super) looped_kept: HashSet<(usize, usize)>,
+}
+
+/// The class of LDS atomics that commute with each other and return nothing: what the dword
+/// holds after any order of them is the same, and no lane sees a value in between. `None` for an
+/// atomic that returns the old value (`_rtn`), reads another dword (`_src2`), stores a value
+/// (`wrxchg`, `cmpst`, `mskor`), wraps (`inc`, `dec`), is a reversed subtraction (`rsub`), or
+/// is anything else. (`ds_add_f32` is taken as commuting: a different order only rounds the
+/// sum differently, as does the order of the lanes within one instruction, which the host
+/// does not keep either.)
+fn commuting_atomic(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ds_add_u32" | "ds_sub_u32" => "add_u32",
+        "ds_add_u64" | "ds_sub_u64" => "add_u64",
+        "ds_add_f32" => "add_f32",
+        "ds_and_b32" => "and_b32",
+        "ds_and_b64" => "and_b64",
+        "ds_or_b32" => "or_b32",
+        "ds_or_b64" => "or_b64",
+        "ds_xor_b32" => "xor_b32",
+        "ds_xor_b64" => "xor_b64",
+        "ds_min_i32" => "min_i32",
+        "ds_max_i32" => "max_i32",
+        "ds_min_u32" => "min_u32",
+        "ds_max_u32" => "max_u32",
+        "ds_min_i64" => "min_i64",
+        "ds_max_i64" => "max_i64",
+        "ds_min_u64" => "min_u64",
+        "ds_max_u64" => "max_u64",
+        "ds_min_f32" => "min_f32",
+        "ds_max_f32" => "max_f32",
+        "ds_min_f64" => "min_f64",
+        "ds_max_f64" => "max_f64",
+        _ => return None,
+    })
+}
+
+/// Whether the LDS atomics of a loop (those in it and in what leads into it back to a barrier,
+/// [`LdsOrder::looped`]) can go without a meeting of the two host waves of a console wave: when
+/// no order of them between the waves can be seen. That holds when none returns a value (no
+/// lane of the loop reads LDS; what comes behind the loop meets first) and all are of one
+/// commuting class ([`commuting_atomic`]): then any interleaving of the two waves leaves every
+/// dword as the console's order does, whatever the addresses. Otherwise (a returning atomic, as
+/// in an allocation counter, or two kinds that do not commute) a host wave running a round ahead
+/// would see or make what the console cannot, so the meeting stays. (Addresses that are each
+/// lane's own would also do; that is not proved here, so such loops keep their meeting.)
+pub(super) fn loop_atomics_independent<'n>(names: impl IntoIterator<Item = &'n str>) -> bool {
+    let mut class = None;
+    for name in names {
+        if name == "ds_nop" {
+            continue;
+        }
+        let Some(c) = commuting_atomic(name) else {
+            return false;
+        };
+        if class.is_some_and(|k| k != c) {
+            return false;
+        }
+        class = Some(c);
+    }
+    true
 }
 
 /// [`LdsOrder`] of `p`: the program cut at its `s_barrier`s into pieces joined by the edges
@@ -1156,8 +1229,17 @@ pub(super) fn lds_order(p: &crate::ir::Program, st: &Structured) -> LdsOrder {
         let writes = near.iter().any(|a| a.2 == Kind::Write);
         let atomics = near.iter().any(|a| a.2 == Kind::Atomic);
         // (on a cycle, and nothing but atomics in it and in what leads to it)
-        if fwd[k] && (0..pieces).filter(|&x| x == k || bwd[x]).flat_map(|x| accesses[x].iter()).all(|a| a.2 == Kind::Atomic) {
-            out.looped.extend(accesses[k].iter().map(|a| (a.0, a.1)));
+        let led: Vec<&(usize, usize, Kind)> =
+            (0..pieces).filter(|&x| x == k || bwd[x]).flat_map(|x| accesses[x].iter()).collect();
+        if fwd[k] && led.iter().all(|a| a.2 == Kind::Atomic) {
+            // (and, unless `VICTORY_LDS_LOOP_ATOMICS=all`, atomics whose order between the
+            // two host waves cannot be seen: [`loop_atomics_independent`])
+            let names = led.iter().map(|a| p.blocks[a.0].insts[a.1].name());
+            if loop_atomics_all() || program_loop_atomics_verified() || loop_atomics_independent(names) {
+                out.looped.extend(accesses[k].iter().map(|a| (a.0, a.1)));
+            } else {
+                out.looped_kept.extend(accesses[k].iter().map(|a| (a.0, a.1)));
+            }
         }
         for &(b, i, kind) in &accesses[k] {
             let ordered = match kind {
@@ -1426,18 +1508,297 @@ fn linear_clamp_sampler(words: &[u32]) -> bool {
 /// `VICTORY_LDS_LOOP_ATOMICS=1` (off by default here; on by default in tn1 64d4931b, from
 /// foxhound 0.2.0-pre.3); unset or `0`: they meet, as before. The switch joins the shader
 /// cache key (`victory_gpu::shader_cache`), so turning it on or off translates again.
+///
+/// `1`: only the loops whose atomics' order between the host waves cannot be seen
+/// ([`loop_atomics_independent`]); the others keep their meetings. `all`: every such loop's
+/// atomics, as `1` did before 2026-11-28 (r29; [`loop_atomics_all`]).
 pub(super) fn loop_atomics_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_LDS_LOOP_ATOMICS").is_ok_and(|v| v.trim() == "1"))
+    #[cfg(test)]
+    if let Some(mode) = TEST_LOOP_ATOMICS.get() {
+        return mode != 0;
+    }
+    loop_atomics_mode() != 0
 }
+
+/// `VICTORY_LDS_LOOP_ATOMICS`: 0 unset or `0`, 1 for `1`, 2 for `all`.
+fn loop_atomics_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LDS_LOOP_ATOMICS").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok(v) if v.eq_ignore_ascii_case("all") => 2,
+        _ => 0,
+    })
+}
+
+/// `VICTORY_LDS_LOOP_ATOMICS=all`: [`LdsOrder::looped`] takes the atomics of every loop of
+/// atomics, dependent or not (the form before r29).
+fn loop_atomics_all() -> bool {
+    #[cfg(test)]
+    if let Some(mode) = TEST_LOOP_ATOMICS.get() {
+        return mode == 2;
+    }
+    loop_atomics_mode() == 2
+}
+
+/// Programs whose dependent loop atomics were checked to tolerate the host waves out of step,
+/// by the first 16 hex digits of the container's BLAKE3 (as run logs name shaders): with
+/// `VICTORY_LDS_LOOP_ATOMICS=1` every loop of atomics in them goes without a meeting, as with
+/// `=all`.
+/// - `a1bf269d5b19f025`, `CS_SortRayTiles` (the cloud pass's counting sort of its ray tiles,
+///   256 threads, four console waves a group): two counting loops (`ds_add_u32`, independent
+///   anyway) and two scattering loops whose `ds_add_rtn_u32` hands each entry its place in its
+///   bin. A host wave a round ahead takes other places of the same bin, never the same one, so
+///   only the order of entries inside a bin changes, which the console leaves open too between
+///   its four waves (the tiles are each traced on their own). With meetings, the host waves of
+///   a console wave whose rounds differ stand at different barriers, and of the 1,068 tiles of
+///   a sorted class 971 were left (see [`LdsOrder::looped`]); without, captures cloud3 and
+///   cloud4 of 2026-11-27 held every tile of the frame once.
+const LOOP_ATOMICS_VERIFIED: [&str; 1] = ["a1bf269d5b19f025"];
+
+/// Whether the program being translated ([`with_program`]) is one of [`LOOP_ATOMICS_VERIFIED`].
+fn program_loop_atomics_verified() -> bool {
+    PROGRAM.with(|p| {
+        let p = p.borrow();
+        !p.is_empty() && LOOP_ATOMICS_VERIFIED.iter().any(|h| p.to_ascii_lowercase().starts_with(h))
+    })
+}
+
+thread_local! {
+    /// A test's choice for [`loop_atomics_on`] (0, 1 or 2 as [`loop_atomics_mode`]), for its
+    /// thread only.
+    pub(super) static TEST_LOOP_ATOMICS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// LDS atomics in loops that kept their meeting under `VICTORY_LDS_LOOP_ATOMICS=1` because their
+/// order between the host waves can be seen ([`LdsOrder::looped_kept`]), over the run's
+/// translations.
+pub(super) static LDS_LOOP_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether accesses outside a program's own shared memory are done as the console does them:
 /// reads give 0, writes are dropped. `VICTORY_LDS_BOUNDS=1` (off by default here; on by default
 /// in tn1 64d4931b, from foxhound 0.2.0-pre.3); unset or `0`: taken as inside, as before. The
 /// switch joins the shader cache key (`victory_gpu::shader_cache`).
 pub(super) fn lds_bounds() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_BOUNDS.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lds_bounds`], for its thread only.
+    pub(super) static TEST_LDS_BOUNDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The title's programs [`lds_bounds`] leaves alone by default (`VICTORY_LDS_BOUNDS_EXEMPT`
+/// unset), by the first 16 hex digits of the container's BLAKE3, as run logs name shaders: the
+/// face network's operations (23 `compute_graph_ops`: matrix and vector products, dot products,
+/// reductions) and the two programs that rebuild a head's normals from its blend shapes
+/// (`CS_MorphableReconstructNormals`, `CS_ReconstructBlendshapeNormals`). They use shared memory
+/// past the size their headers give; held to it their results are zeros, and cutscene heads draw
+/// as eyes and teeth only (RTX 5080, Series X, the interview and the store flashback: bounds on
+/// 16.6 fps without faces, off everywhere 7.2 fps, on with these exempt 18.1 fps with faces).
+/// Ported from Kemerd/VIctory-NVIDIA-RT pull request #14 = trustno1-coder/VIctory-NVIDIA pull
+/// request #938 (Victorywillbeours222, 509774b1 / 9eb44fa6), GPL-3.0-or-later.
+/// Of these, a fox2 drive on Series S (r26, logs 20261128-033706) binds six:
+/// `e4576c6eca0f8ce3` SmallMatMul, `0709e8356abd9082` SmallMatMulAligned,
+/// `f8425d3c03df62a0` MatMulAligned, `3d65925d7cd4a39a` VecMatMul, `7de0f9db96ddd295`
+/// VecMatMulAligned and `e4a7e088c7780ce8` ReconstructBlendshapeNormals.
+pub const LDS_FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+/// The list [`lds_bounds_exempt`] uses, from `VICTORY_LDS_BOUNDS_EXEMPT`: unset, the face
+/// programs ([`LDS_FACE_PROGRAMS`]); `0` or empty, none (every program bounded, as before);
+/// otherwise `<hash>[,<hash>..]`, which replaces the list.
+pub(super) fn lds_exempt_list(value: Option<&str>) -> Vec<String> {
+    match value {
+        None => LDS_FACE_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
+        Some(v) => v
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "0")
+            .collect(),
+    }
+}
+
+/// Whether `hash` (the container's BLAKE3 in hex, at least its first 16 digits) starts with one
+/// of `list`'s.
+pub(super) fn lds_exempt_in(list: &[String], hash: &str) -> bool {
+    !hash.is_empty() && list.iter().any(|h| hash.to_ascii_lowercase().starts_with(h.as_str()))
+}
+
+/// Whether the program `hash` names (the container's BLAKE3 in hex) is translated without the
+/// bounds of [`lds_bounds`], which it would otherwise get: false while the bounds are off. The
+/// shader cache keys such a container apart (`victory_gpu::shader_cache`), so only those
+/// programs translate again when the list or the bounds change.
+pub fn lds_bounds_exempt(hash: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    lds_bounds()
+        && lds_exempt_in(
+            LIST.get_or_init(|| lds_exempt_list(std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").ok().as_deref())),
+            hash,
+        )
+}
+
+thread_local! {
+    /// The container being translated on this thread, as the hex of its BLAKE3 ([`with_program`]).
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` (a translation) with `hash` (the hex of the container's BLAKE3) as the program being
+/// translated on this thread, for the settings that name programs ([`lds_bounds_exempt`]).
+/// From Kemerd/VIctory-NVIDIA-RT #14 (see [`LDS_FACE_PROGRAMS`]).
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    let before = PROGRAM.with(|p| std::mem::replace(&mut *p.borrow_mut(), hash.to_owned()));
+    let out = f();
+    PROGRAM.with(|p| *p.borrow_mut() = before);
+    out
+}
+
+/// The program being translated on this thread ([`with_program`]): the hex of its container's
+/// BLAKE3, empty outside a translation (`crate::retouch`).
+pub fn program_being_translated() -> String {
+    PROGRAM.with(|p| p.borrow().clone())
+}
+
+/// Whether the program being translated on this thread is exempt ([`lds_bounds_exempt`]).
+fn program_lds_exempt() -> bool {
+    PROGRAM.with(|p| lds_bounds_exempt(&p.borrow()))
+}
+
+/// `VICTORY_CUBE_ARRAYS=1`: a cube sample whose face operand is a cube array's (8 × slice +
+/// face, [`CubeFace::Array`] or [`CubeFace::ConstantLayer`]) declares a TextureCubeArray and
+/// samples the slice and face the operand gives. Unset or `0`: every cube is a cube, as before,
+/// and a slice of 1 or more samples slice 0's +X face (upstream issue #720). Off by default: the
+/// array is told by how the operand is made, and a cube view declared as an array samples
+/// nothing right. The switch joins the shader cache key only while it is on
+/// (`victory_gpu::shader_cache`). Ported from XFlawless1/VIctory ed1e0645 (and Altorru/VIctory
+/// c2197db3), GPL-3.0-or-later.
+pub fn cube_arrays_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CUBE_ARRAYS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CUBE_ARRAYS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_RAY_COUNT=1`: each ray-tracing node test (`intersect.rs`) also counts what it found
+/// into the host's buffer at [`super::shader::SLOT_RAY_COUNT`], in its program's record
+/// ([`ray_count_slot`]): a log-only diagnostic of whether the title's rays find anything. Off
+/// (unset, or anything but `1`): nothing of it is made, and the code is as before. The switch
+/// joins the shader cache key only while it is on (`victory_gpu::shader_cache`).
+pub fn ray_count_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_COUNT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RAY_COUNT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The record of the [`super::shader::SLOT_RAY_COUNT`] buffer that the program `hash` names (the
+/// hex of its container's BLAKE3, at least the first 16 digits, as [`with_program`] gives it and
+/// the host's pipelines log it) counts into: 1 + the first 16 digits modulo the records but one.
+/// 0 for a program without such a name. The host maps records back to programs the same way;
+/// two programs may share one.
+pub fn ray_count_slot(hash: &str) -> u32 {
+    let slots = u64::from(super::shader::RAY_COUNT_SLOTS - 1);
+    hash.get(..16)
+        .and_then(|h| u64::from_str_radix(h, 16).ok())
+        .map_or(0, |v| 1 + (v % slots) as u32)
+}
+
+/// The record of the program being translated on this thread ([`ray_count_slot`]).
+pub(super) fn program_ray_slot() -> u32 {
+    PROGRAM.with(|p| ray_count_slot(&p.borrow()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_count_on`], for its thread only.
+    pub(super) static TEST_RAY_COUNT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`cube_arrays_on`], for its thread only.
+    pub(super) static TEST_CUBE_ARRAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What makes a cube sample's face operand ([`Lower::cube_face_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CubeFace {
+    /// `v_cubeid_f32` or a constant below 8: a cube's face.
+    Plain,
+    /// A multiply-add by 8.0: a cube array's slice and face.
+    Array,
+    /// A constant of 8 or more: a cube array's slice 1 or later, always.
+    ConstantLayer,
+    /// Made otherwise (by the instruction named): taken as a cube.
+    Other(&'static str),
+}
+
+/// The cube samples of the translation on this thread, by [`CubeFace`]: plain, array,
+/// constant slice 1+, other (with the first other maker).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CubeSamples {
+    pub plain: u32,
+    pub array: u32,
+    pub constant_layer: u32,
+    pub other: u32,
+    pub other_maker: Option<&'static str>,
+}
+
+thread_local! {
+    static CUBE_SAMPLES: std::cell::Cell<CubeSamples> = const {
+        std::cell::Cell::new(CubeSamples { plain: 0, array: 0, constant_layer: 0, other: 0, other_maker: None })
+    };
+}
+
+/// Cube samples found by the run's translations whose face operand is a cube array's (array
+/// and constant slice 1+), and the programs with any ([`take_cube_samples`]).
+pub(super) static CUBE_ARRAY_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// See [`CUBE_ARRAY_SITES`].
+pub(super) static CUBE_ARRAY_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn count_cube_sample(found: CubeFace) {
+    CUBE_SAMPLES.with(|n| {
+        let mut s = n.get();
+        match found {
+            CubeFace::Plain => s.plain += 1,
+            CubeFace::Array => s.array += 1,
+            CubeFace::ConstantLayer => s.constant_layer += 1,
+            CubeFace::Other(by) => {
+                s.other += 1;
+                s.other_maker.get_or_insert(by);
+            }
+        }
+        n.set(s);
+    });
+}
+
+/// The cube samples counted since the last call on this thread (a translation's, when called
+/// after it), which it clears; adds the cube-array ones to the run's totals.
+pub fn take_cube_samples() -> CubeSamples {
+    let s = CUBE_SAMPLES.with(|n| n.replace(CubeSamples::default()));
+    let arrays = u64::from(s.array + s.constant_layer);
+    if arrays > 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        CUBE_ARRAY_SITES.fetch_add(arrays, Relaxed);
+        CUBE_ARRAY_PROGRAMS.fetch_add(1, Relaxed);
+    }
+    s
 }
 
 /// How many LDS accesses [`lds_bounds`] guarded and LDS atomics [`loop_atomics_on`] left
@@ -1489,6 +1850,13 @@ pub(super) fn legacy_mul_exact() -> bool {
         return on;
     }
     std::env::var_os("VICTORY_LEGACY_MUL_EXACT").is_some_and(|v| v == "1")
+}
+
+/// `VICTORY_FMAC_ACC_MODIFIERS=1` applies VOP3 source 2 modifiers to
+/// `v_fmac_f32`'s implicit accumulator.
+pub(super) fn fmac_acc_modifiers() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_FMAC_ACC_MODIFIERS").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_MINMAX_EXACT=1`: a maximum or minimum ([`Lower::max_min`]) of a value with
@@ -1837,11 +2205,12 @@ impl<'a> Lower<'a> {
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
             let all = if PAIR_MEETINGS.get() || loop_atomics_on() { lds_order(p, x.st) } else { LdsOrder::default() };
-            let looped = if loop_atomics_on() { all.looped } else { HashSet::new() };
+            let (looped, looped_kept) =
+                if loop_atomics_on() { (all.looped, all.looped_kept) } else { (HashSet::new(), HashSet::new()) };
             if PAIR_MEETINGS.get() {
-                LdsOrder { looped, unordered: all.unordered, unstable: all.unstable }
+                LdsOrder { looped, looped_kept, unordered: all.unordered, unstable: all.unstable }
             } else {
-                LdsOrder { looped, ..LdsOrder::default() }
+                LdsOrder { looped, looped_kept, ..LdsOrder::default() }
             }
         };
         if let StageIo::Cs(cs) = x.native.io {
@@ -2179,6 +2548,7 @@ impl<'a> Lower<'a> {
             meeting: None,
             lds_unordered: lds_order.unordered.clone(),
             lds_looped: lds_order.looped.clone(),
+            lds_looped_kept: lds_order.looped_kept.clone(),
             pair_waves,
             pair_base: None,
             flat: None,
@@ -4117,7 +4487,7 @@ impl<'a> Lower<'a> {
         };
         let op = *v.src.get(k).ok_or("a missing operand")?;
         let selected = Self::sdwa_src(inst, k);
-        let mut f = match op {
+        let f = match op {
             _ if selected.is_some() => {
                 let (sel, sext) = selected.expect("checked");
                 let x = self.operand(inst, &op)?;
@@ -4150,14 +4520,18 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
-        if v.abs >> k & 1 != 0 {
+        Ok(self.float_modifiers(f, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
+    }
+
+    fn float_modifiers(&mut self, mut f: V, abs: bool, neg: bool) -> V {
+        if abs {
             f = self.unary(6, f);
         }
-        if v.neg >> k & 1 != 0 {
+        if neg {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
         }
-        Ok(f)
+        f
     }
 
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
@@ -5930,7 +6304,8 @@ impl<'a> Lower<'a> {
         // 2026-11-27. The list those captures hold, 7,200 dwords, is two lists of 3,600 one
         // behind the other, the tiles with cloud in them and those without; all 3,680 tiles of
         // the frame were in it once each in cloud4.)
-        let limit = if lds_bounds() { self.s.title_lds_dwords } else { 0 };
+        // (Not for the face programs, [`lds_bounds_exempt`]: they reach past their header's size.)
+        let limit = if lds_bounds() && !program_lds_exempt() { self.s.title_lds_dwords } else { 0 };
         let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
@@ -6321,6 +6696,14 @@ impl<'a> Lower<'a> {
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else {
+                if self.lds_looped_kept.contains(&(b, i)) {
+                    // (`VICTORY_LDS_LOOP_ATOMICS=1`, but the order of this loop's atomics between
+                    // the host waves can be seen: [`loop_atomics_independent`])
+                    LDS_LOOP_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                        eprintln!("WAVE64-LDS-LOOP {name} at {offset:#x}: its loop's atomics depend on their order, the host waves meet");
+                    }
+                }
                 // the two host waves of a console wave meet before each LDS access: what the
                 // other half wrote is visible, and what it still reads is not overwritten
                 self.meet();
@@ -9347,7 +9730,14 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => {
+                        let acc = if (v.abs | v.neg) & 4 != 0 && fmac_acc_modifiers() {
+                            self.float_modifiers(acc, v.abs & 4 != 0, v.neg & 4 != 0)
+                        } else {
+                            acc
+                        };
+                        self.fmad(a, bb, acc)
+                    }
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -11827,6 +12217,23 @@ impl<'a> Lower<'a> {
             Ok(l.s.m.bin(c, Bin::And, x, mask))
         };
         let addr_val = |l: &mut Self, k: usize| -> Result<V, Why> { addr_packed(l, 0, k) };
+        // A cube array's face operand is 8 × slice + face; GFX10 MIMG has no array bit, so the
+        // operand's maker tells ([`Lower::cube_face_kind`], counted for the translation's probe,
+        // [`take_cube_samples`]). `VICTORY_CUBE_ARRAYS=1` ([`cube_arrays_on`]) then declares a
+        // TextureCubeArray (DXIL kind 9) and passes the slice; off, the view stays a cube.
+        // shortcut: 16-bit coordinates and size queries stay plain cubes.
+        let kind = if kind == 5 && !*a16 && name != "image_get_resinfo" {
+            let face = usize::from(name.ends_with("_o"))
+                + usize::from(name.starts_with("image_sample_b"))
+                + usize::from(name.starts_with("image_sample_c"))
+                + 4 * usize::from(name.starts_with("image_sample_d") || name.starts_with("image_sample_c_d"))
+                + 2;
+            let found = regs.get(face).map_or(CubeFace::Other("no face operand"), |&r| self.cube_face_kind(inst, r));
+            count_cube_sample(found);
+            if cube_arrays_on() && matches!(found, CubeFace::Array | CubeFace::ConstantLayer) { 9 } else { 5 }
+        } else {
+            kind
+        };
         let src = self
             .descriptors
             .get(&(site, false))
@@ -12128,7 +12535,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if matches!(kind, 5 | 9) { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -12149,7 +12556,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if matches!(kind, 5 | 9) && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // CalculateLOD takes spatial coordinates only. Array samples
@@ -12159,8 +12566,22 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+            if matches!(kind, 5 | 9) {
+                // A cube array's operand: slice = floor(op / 8), face = op - 8 × slice (exact:
+                // powers of two); XFlawless1/VIctory ed1e0645 and Altorru/VIctory c2197db3,
+                // upstream issue #720, GPL-3.0-or-later.
+                let face = if kind == 9 {
+                    let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
+                    let (eighth, eight) = (k(self, 0.125), k(self, 8.0));
+                    let slice = self.s.m.bin(c, Bin::Mul, cs[2], eighth);
+                    let slice = self.unary(27, slice); // round down
+                    cs[3] = slice;
+                    let whole = self.s.m.bin(c, Bin::Mul, slice, eight);
+                    self.s.m.bin(c, Bin::Sub, cs[2], whole)
+                } else {
+                    cs[2]
+                };
+                let dir = self.cube_direction(cs[0], cs[1], face);
                 cs[..3].copy_from_slice(&dir);
             }
             if *unorm {
@@ -12198,7 +12619,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if matches!(kind, 5 | 9) {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -12342,7 +12763,7 @@ impl<'a> Lower<'a> {
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
-                63 if kind == 5 => {
+                63 if matches!(kind, 5 | 9) => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -12650,8 +13071,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    // shortcut: unless `VICTORY_CUBE_ARRAYS=1` finds a cube array (whose face
+    // operand adds 8 × the slice, split off before this), the view is taken as
+    // a cube.
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -12682,6 +13104,53 @@ impl<'a> Lower<'a> {
             }
             r
         })
+    }
+
+    /// What makes the face operand a cube sample reads from VGPR `reg`: `v_cubeid_f32` (a
+    /// cube's face, 0-5), a multiply-add by 8.0 (`ffma(slice, 8.0, face)`, as compilers build a
+    /// cube array's operand: a cube array), a constant (8 or more: a cube array's slice 1 or
+    /// later), or something else. From XFlawless1/VIctory ed1e0645 (`cube_array_operand`;
+    /// upstream issue #720), GPL-3.0-or-later.
+    fn cube_face_kind(&self, inst: &Inst, reg: u8) -> CubeFace {
+        const EIGHT: u32 = 0x4100_0000; // 8.0
+        // A value's bits when the lowering has it as a constant.
+        let constant = |v: Value| match self.vals.get(&v) {
+            Some(&Val::I32(x)) => self.s.m.int_value(x).map(|x| x as u32),
+            _ => None,
+        };
+        let Some(v) = inst.read(Reg::V(reg)) else {
+            return CubeFace::Other("no face operand");
+        };
+        if let Some(bits) = constant(v) {
+            return if f32::from_bits(bits) >= 8.0 { CubeFace::ConstantLayer } else { CubeFace::Plain };
+        }
+        let Some(def) = self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|d| d.writes.iter().any(|w| w.1 == v))
+        else {
+            return CubeFace::Other("a join or an input");
+        };
+        let name = def.name();
+        if name == "v_cubeid_f32" {
+            return CubeFace::Plain;
+        }
+        let Fields::Valu(fields) = &def.fields else {
+            return CubeFace::Other(name);
+        };
+        if !matches!(
+            name,
+            "v_fma_f32" | "v_fmac_f32" | "v_fmamk_f32" | "v_fmaak_f32" | "v_mad_f32" | "v_mac_f32" | "v_madmk_f32" | "v_madak_f32"
+        ) || fields.neg & 3 != 0
+        {
+            return CubeFace::Other(name);
+        }
+        // The multiplied operands come first (`fmamk`'s K is the second).
+        let by_eight = fields.src.iter().take(2).any(|op| match *op {
+            Operand::Literal(x) => x == EIGHT,
+            Operand::Const(c) => crate::resource::inline(c) == Some(EIGHT),
+            Operand::Scalar { code, .. } => def.read(Reg::S(code)).and_then(constant) == Some(EIGHT),
+            Operand::Vector { reg, .. } => def.read(Reg::V(reg)).and_then(constant) == Some(EIGHT),
+            Operand::Attr { .. } => false,
+        });
+        if by_eight { CubeFace::Array } else { CubeFace::Other(name) }
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

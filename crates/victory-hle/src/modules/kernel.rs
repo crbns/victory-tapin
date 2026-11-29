@@ -238,6 +238,9 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
+    // `VICTORY_RAY_COUNT=1`: the node tests' counts for the whole run.
+    #[cfg(windows)]
+    victory_gpu::raycount::at_exit();
     host::exit(code)
 }
 

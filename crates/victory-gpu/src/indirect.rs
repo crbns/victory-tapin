@@ -133,11 +133,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // not filled (the title leaves all ones there): empty,
         // and not counted below either. (65,535 groups of meshlets read
         // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
+        bool filled = g.x <= 65535u;
+        if (!filled) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // The console takes X alone: a filled record of (1593, 0, 0) runs
+        // 1593 groups (`VICTORY_MESH_X_ONLY=1`, `mesh_x_only`; tn1 #996).
+        if (MESH_X_ONLY && filled) {
+            g.yz = uint2(1u, 1u);
+        }
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -302,12 +308,41 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether a filled mesh record runs X groups whatever its Y and Z say
+/// (`VICTORY_MESH_X_ONLY=1`). The console takes X alone as a mesh dispatch's
+/// group count; a terrain batch of the title gives records such as
+/// `(1593, 0, 0)`, which D3D12 runs as nothing: terrain under grass and road
+/// shoulders drew black (RTX 4090 replay, near-black pixels of two 80x40
+/// patches 3,086 and 2,490 of 3,200 before, 0 after). Off (unset or `0`):
+/// Y and Z are clamped to 1 and a zero cancels the dispatch, as before.
+/// Unfilled slots (X over 65,535) stay empty either way. Ported from
+/// trustno1-coder/VIctory-NVIDIA pull request #996 (invismann, 216bca96),
+/// GPL-3.0-or-later.
+fn mesh_x_only() -> u32 {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_X_ONLY.get() {
+        return u32::from(on);
+    }
+    u32::from(std::env::var("VICTORY_MESH_X_ONLY").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`mesh_x_only`], for its thread only.
+    static TEST_MESH_X_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     #[cfg(feature = "diagnostics")]
     let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define MESH_X_ONLY {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        mesh_x_only()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -3149,6 +3184,87 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // (A mesh record that asks for nothing notes nothing.)
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+        }
+    }
+
+    /// `VICTORY_MESH_X_ONLY=1` (tn1 #996): a filled mesh record runs X groups
+    /// whatever its Y and Z say, by the clamp of one execution and by a batch
+    /// alike, and is charged for X; a slot of all ones stays empty. Off, Y
+    /// and Z are clamped to 1 as before and a zero cancels the record.
+    #[test]
+    fn warp_mesh_records_of_x_alone_run_x_groups() {
+        const KIND_MESH: u32 = 10;
+        let records: [[u32; 4]; 5] =
+            [[1593, 0, 0, 7], [1593, 1, 1, 7], [0, 1, 1, 7], [519, u32::MAX, 0, 7], [u32::MAX, u32::MAX, u32::MAX, 7]];
+        for on in [true, false] {
+            TEST_MESH_X_ONLY.set(Some(on));
+            let Some(mut warp) = WarpHarness::new() else {
+                TEST_MESH_X_ONLY.set(None);
+                return;
+            };
+            let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+            TEST_MESH_X_ONLY.set(None);
+            let (src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+            for (i, words) in records.iter().enumerate() {
+                for (w, word) in words.iter().enumerate() {
+                    // SAFETY: five records of 32 bytes in 64 KiB.
+                    unsafe { src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word) };
+                }
+            }
+            let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+            let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
+            let dst = warp.default_uav(64 << 10);
+            let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+            let words = batch::words(KIND_MESH).unwrap();
+            let stride = words * 4;
+            for (i, record) in records.iter().enumerate() {
+                let offset = i as u64 * 32;
+                let mut seen = Vec::new();
+                for batched in [false, true] {
+                    // SAFETY: mapped buffers; nothing runs.
+                    unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+                    if batched {
+                        batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                        // SAFETY: the mapped table; the list has not run.
+                        let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+                        assert_eq!(table.place(1, offset, KIND_MESH), Some(0));
+                    } else {
+                        assert!(record_clamp_as(
+                            &warp.clamp,
+                            &warp.list,
+                            (&dst, D3D12_RESOURCE_STATE_COMMON),
+                            budget_gpu,
+                            (&src, offset),
+                            None,
+                            (KIND_MESH, stride, 1),
+                            false,
+                        ));
+                    }
+                    // SAFETY: an open list; the records are readable as arguments.
+                    unsafe {
+                        warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(stride));
+                        warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    }
+                    warp.submit_and_wait();
+                    // SAFETY: the list has run; mapped words.
+                    let out: Vec<u32> = (0..3).map(|w| unsafe { back_ptr.cast::<u32>().add(w).read_volatile() }).collect();
+                    // SAFETY: as above.
+                    let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+                    seen.push((out, spent));
+                }
+                let [x, y, z, _] = *record;
+                let want = match (x <= 65_535, on) {
+                    (false, _) => [0, 0, 0],
+                    (true, true) => [x, 1, 1],
+                    (true, false) => [x, y.min(1), z.min(1)],
+                };
+                let charge = want[0] * want[1] * want[2] * 128;
+                for (batched, (out, spent)) in seen.iter().enumerate() {
+                    assert_eq!(out[..], want, "record {record:?}, switch {on}, batched {batched}");
+                    assert_eq!(*spent, charge, "record {record:?}, switch {on}, batched {batched}: charged");
+                }
+            }
         }
     }
 

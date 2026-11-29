@@ -100,6 +100,12 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_with(body, threads, lds_bytes, &[])
+}
+
+/// [`build_cs`] with more table resources (`used`) for `body` to read (XFlawless1/VIctory
+/// ed1e0645).
+fn build_cs_with(body: &[u32], threads: u32, lds_bytes: u32, used: &[UsedResource]) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -145,7 +151,10 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             dwords: 4,
             user_data: 4,
             slot: 1,
-        }],
+        }]
+        .into_iter()
+        .chain(used.iter().copied())
+        .collect(),
         io: StageIo::Cs(ComputeIo {
             rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
             threads: [threads, 1, 1],
@@ -175,8 +184,8 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
+        static_samplers: lowered.samplers.iter().map(|&w| super::sampler::StaticSampler::from_words(w)).collect(),
         samplers: lowered.samplers,
-        static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
@@ -214,6 +223,17 @@ fn run_cases_on(
     shader: &HostShader,
     cases: &[[u32; 4]],
     devices: &[(&str, bool)],
+    check: impl FnMut(&str, usize, [u32; 4], u32),
+) {
+    run_cases_with(shader, &[View::RawUav(1)], cases, devices, check);
+}
+
+/// [`run_cases_on`] with these views in the table (the result UAV first).
+fn run_cases_with(
+    shader: &HostShader,
+    views: &[View],
+    cases: &[[u32; 4]],
+    devices: &[(&str, bool)],
     mut check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,7 +264,7 @@ fn run_cases_on(
                     &pso,
                     &Dispatch {
                         roots: vec![(0, Root::Constants(ud))],
-                        views: &[View::RawUav(1)],
+                        views,
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
@@ -1999,6 +2019,21 @@ fn rdna_card() -> bool {
     }
 }
 
+#[test]
+fn v_fmac_f32_uses_accumulator_modifiers() {
+    let cases = [[2.0f32.to_bits(), 3.0f32.to_bits(), (-4.0f32).to_bits(), 0]];
+    for (abs, neg, fixed_result) in [(4, 0, 10.0f32), (0, 4, 10.0), (4, 4, 2.0)] {
+        let mut body = vec![vop1(0x001, 5, vgpr(3))];
+        body.extend(vop3_mod(0x12B, 5, vgpr(1), vgpr(2), 0, abs, neg, 0, false));
+        body.push(vop1(0x001, 0, vgpr(5)));
+        let shader = build_valu_cs(&body);
+        let expected = if super::lower::fmac_acc_modifiers() { fixed_result } else { 2.0 };
+        run_cases(&shader, &cases, |backend, _, _, got| {
+            assert_eq!(got, expected.to_bits(), "{backend}: abs={abs}, neg={neg}");
+        });
+    }
+}
+
 /// The forms written for the console's own kind of hardware give, on such a
 /// card, what the ones spelled out for every host give; a legacy product's
 /// zero may have the other sign.
@@ -2478,5 +2513,213 @@ fn exact_shortcuts_give_the_bits_of_the_spelled_out_forms() {
                 [f32::from_bits(case[0]), f32::from_bits(case[1])]
             );
         }
+    }
+}
+
+/// `VICTORY_LDS_BOUNDS_EXEMPT` (Kemerd/VIctory-NVIDIA-RT #14): unset gives the 25 face
+/// programs, `0` or empty none, a list replaces them; hashes match by prefix, case aside.
+#[test]
+fn lds_bounds_exempt_list_reads_the_switch() {
+    let face = lower::lds_exempt_list(None);
+    assert_eq!(face.len(), 25);
+    assert!(lower::lds_exempt_in(&face, "e4a7e088c7780ce8"));
+    // (the full BLAKE3 in hex, as `shader_cache` passes it)
+    assert!(lower::lds_exempt_in(&face, "E4A7E088C7780CE8ffffffffffffffffffffffffffffffffffffffffffffffff"));
+    assert!(!lower::lds_exempt_in(&face, "61e54e90adccaf6a"));
+    assert!(!lower::lds_exempt_in(&face, ""));
+    assert!(lower::lds_exempt_list(Some("0")).is_empty());
+    assert!(lower::lds_exempt_list(Some("")).is_empty());
+    let own = lower::lds_exempt_list(Some(" 61E54E90ADCCAF6A ,0, abc"));
+    assert_eq!(own, ["61e54e90adccaf6a", "abc"]);
+    assert!(!lower::lds_exempt_in(&own, "e4a7e088c7780ce8"));
+}
+
+/// With `VICTORY_LDS_BOUNDS=1` an LDS access is given the program's bounds, except in a
+/// program the exemption names ([`super::with_program`]); with the bounds off nothing is
+/// exempt, so the shader cache keys nothing apart.
+#[test]
+fn lds_bounds_skip_the_exempt_programs() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut body = vec![vop1(0x001, 5, 0x80)];
+    body.extend(ds(DS_WRITE_B32, 0, 5, 1));
+    body.extend(ds(DS_READ_B32, 0, 5, 0));
+    let bounded = |program: &str, on: bool| {
+        lower::TEST_LDS_BOUNDS.set(Some(on));
+        let before = lower::LDS_BOUNDED.load(Relaxed);
+        let shader = super::with_program(program, || build_cs(&body, 1, 512));
+        let n = lower::LDS_BOUNDED.load(Relaxed) - before;
+        lower::TEST_LDS_BOUNDS.set(None);
+        (n, shader.dxil)
+    };
+    let (n_plain, plain) = bounded("", true);
+    assert_eq!(n_plain, 2, "the write and the read are bounded");
+    let (n_face, face) = bounded("e4a7e088c7780ce8", true);
+    assert_eq!(n_face, 0, "a face program keeps its LDS unbounded");
+    let (n_off, off) = bounded("", false);
+    assert_eq!(n_off, 0);
+    assert_eq!(face, off, "exempt is written as the bounds off");
+    assert_ne!(plain, off);
+    lower::TEST_LDS_BOUNDS.set(Some(false));
+    assert!(!super::lds_bounds_exempt("e4a7e088c7780ce8"), "nothing is exempt with the bounds off");
+    lower::TEST_LDS_BOUNDS.set(Some(true));
+    assert!(super::lds_bounds_exempt("e4a7e088c7780ce8"));
+    lower::TEST_LDS_BOUNDS.set(None);
+}
+
+/// SMEM `s_load_dwordx8 s[dst:dst+7], s[base:base+1], byte_off` (soffset = null).
+const fn s_load_dwordx8(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        125 << 25 | byte_off,
+    ]
+}
+
+/// `image_sample_lz v0, v[1:3], s[12:19], s[20:23] dmask:0x1 dim:CUBE`.
+const IMAGE_SAMPLE_LZ_CUBE: [u32; 2] = [0xF09C_0118, 3 << 16 | 5 << 21 | 1];
+
+/// A cube-sampling program (XFlawless1/VIctory ed1e0645): the image at heap index 1 in
+/// `s[12:19]`, an immediate point sampler in `s[20:23]`, then `face` (which leaves the face
+/// operand in `v3`; s and t are 1.5 in `v1`, `v2`) and the sample into `v0`. With
+/// `VICTORY_CUBE_ARRAYS` as `arrays` says, and the probe's count of the sample.
+fn cube_sample_cs(face: &[u32], arrays: bool) -> (HostShader, lower::CubeSamples) {
+    let mut body = s_load_dwordx8(12, 4, 32).to_vec();
+    body.extend((20..24).map(|s| s_mov_b32(s, 0x80)));
+    body.extend_from_slice(face);
+    body.extend_from_slice(&IMAGE_SAMPLE_LZ_CUBE);
+    lower::TEST_CUBE_ARRAYS.set(Some(arrays));
+    let _ = lower::take_cube_samples();
+    let shader = build_cs_with(
+        &body,
+        1,
+        0,
+        &[UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 4,
+            slot: 1,
+        }],
+    );
+    let found = lower::take_cube_samples();
+    lower::TEST_CUBE_ARRAYS.set(None);
+    (shader, found)
+}
+
+/// Texels of `cubes` cubes of 1×1 faces, each holding `10 × cube + face`.
+fn numbered_faces(cubes: u32) -> Vec<[f32; 4]> {
+    (0..6 * cubes).map(|i| [(10 * (i / 6) + i % 6) as f32, 0.0, 0.0, 1.0]).collect()
+}
+
+/// The face operand as compilers build it for a cube array, v3 = v_fma_f32(slice, 8.0, face):
+/// with `VICTORY_CUBE_ARRAYS=1` every slice and face reads its own texel (upstream issue #720;
+/// XFlawless1/VIctory ed1e0645); off, as before, a slice of 1 or more reads slice 0's +X face.
+#[test]
+fn cube_array_samples_read_the_slice_and_face_of_the_operand() {
+    let mut fma = vop3(0x14B, 3, vgpr(3), 255, vgpr(4)).to_vec();
+    fma.push(8.0f32.to_bits());
+    let texels = numbered_faces(3);
+    let views = [View::RawUav(1), View::CubeArray(1, 3, &texels)];
+    let at = |slice: u32, face: u32| [1.5f32, 1.5, slice as f32, face as f32].map(f32::to_bits);
+    let cases = [at(0, 0), at(0, 2), at(1, 2), at(1, 5), at(2, 1), at(2, 4)];
+    for arrays in [true, false] {
+        let (shader, found) = cube_sample_cs(&fma, arrays);
+        assert_eq!(found.array, 1, "the probe finds the array operand");
+        assert_eq!(found.plain + found.constant_layer + found.other, 0);
+        if !arrays {
+            // (Declared a cube over a cube-array view: on the host only what slice 0 gives is
+            // defined, so only the declaration is checked.)
+            let (on, _) = cube_sample_cs(&fma, true);
+            assert_ne!(shader.dxil, on.dxil, "the switch changes the translation");
+            continue;
+        }
+        run_cases_with(&shader, &views, &cases, &[("hardware", false), ("warp", true)], |backend, _, inp, got| {
+            let (slice, face) = (f32::from_bits(inp[2]), f32::from_bits(inp[3]));
+            assert_eq!(f32::from_bits(got), 10.0 * slice + face, "{backend}: slice {slice}, face {face}");
+        });
+    }
+}
+
+/// A face operand of `v_cubeid_f32` or a plain move is a cube's, switch on or off: the
+/// translation is the same either way and reads faces 0-5 of a cube view.
+#[test]
+fn cube_samples_of_a_plain_operand_stay_cubes() {
+    let mov = [vop1(0x001, 3, vgpr(4))];
+    let (on, found) = cube_sample_cs(&mov, true);
+    let (off, _) = cube_sample_cs(&mov, false);
+    assert_eq!(found.other, 1, "a move is counted as made otherwise");
+    assert_eq!(found.array + found.constant_layer, 0);
+    assert_eq!(on.dxil, off.dxil, "a plain cube is written alike with the switch on");
+    // v3 = v_cubeid_f32(v1, v2, v4): a cube's face id.
+    let (_, cubeid) = cube_sample_cs(&vop3(0x144, 3, vgpr(1), vgpr(2), vgpr(4)), true);
+    assert_eq!(cubeid.plain, 1);
+    let texels = numbered_faces(1);
+    let views = [View::RawUav(1), View::Cube(1, 1, &texels)];
+    let cases: Vec<[u32; 4]> = (0..6).map(|face| [1.5f32, 1.5, 0.0, face as f32].map(f32::to_bits)).collect();
+    run_cases_with(&on, &views, &cases, &[("hardware", false), ("warp", true)], |backend, _, inp, got| {
+        let face = f32::from_bits(inp[3]);
+        assert_eq!(f32::from_bits(got), face, "{backend}: face {face}");
+    });
+}
+
+/// Not a test: the cube-array probe over a book of containers (`VICTORY_CUBE_CENSUS=<file>`, the
+/// records of `cache\pipelines\known-shaders.bin`: stage byte, 32-byte BLAKE3, u32 size, the
+/// container), printing per program with cube samples its hash, the first `XX_` name it holds
+/// and the probe's counts ([`lower::take_cube_samples`]). Reads the file only; writes nothing.
+#[test]
+#[ignore = "a tool: VICTORY_CUBE_CENSUS=<known-shaders.bin>"]
+fn cube_census() {
+    let Some(path) = std::env::var_os("VICTORY_CUBE_CENSUS") else { return };
+    let book = std::fs::read(path).expect("the book");
+    let mut jobs = Vec::new();
+    let mut at = 0;
+    while at + 37 <= book.len() {
+        let size = u32::from_le_bytes(book[at + 33..at + 37].try_into().unwrap()) as usize;
+        let hash: String = book[at + 1..at + 9].iter().map(|b| format!("{b:02x}")).collect();
+        jobs.push((hash, &book[at + 37..(at + 37 + size).min(book.len())]));
+        at += 37 + size;
+    }
+    let name = |c: &[u8]| -> String {
+        for start in 0..c.len().saturating_sub(4) {
+            if c[start + 2] == b'_' && c[start..start + 2].iter().all(u8::is_ascii_uppercase) {
+                let end = c[start..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(c.len(), |n| start + n);
+                if end - start > 8 {
+                    return String::from_utf8_lossy(&c[start..end]).into_owned();
+                }
+            }
+        }
+        String::new()
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let lines = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((hash, c)) = jobs.get(i) else { break };
+                let _ = lower::take_cube_samples();
+                let ok = std::panic::catch_unwind(|| super::translate(c).is_ok()).unwrap_or(false);
+                let n = lower::take_cube_samples();
+                if n.plain + n.array + n.constant_layer + n.other > 0 {
+                    lines.lock().unwrap().push(format!(
+                        "{hash}\t{}\tarray={}\tconst_slice={}\tcube={}\tother={}\tmaker={}\ttranslated={ok}",
+                        name(c),
+                        n.array,
+                        n.constant_layer,
+                        n.plain,
+                        n.other,
+                        n.other_maker.unwrap_or("")
+                    ));
+                }
+            });
+        }
+    });
+    let mut lines = lines.into_inner().unwrap();
+    lines.sort();
+    println!("{} containers; {} with cube samples", jobs.len(), lines.len());
+    for l in lines {
+        println!("{l}");
     }
 }

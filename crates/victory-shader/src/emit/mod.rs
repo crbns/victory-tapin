@@ -120,13 +120,17 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{
+    CubeSamples, LDS_FACE_PROGRAMS, cube_arrays_on, host_settings, lds_bounds_exempt, program_being_translated,
+    ray_count_on, ray_count_slot, set_host_max_wave, set_host_rdna, take_cube_samples, with_program,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     SLOT_VIEW_MAP, VIEW_MAP_COUNT, set_view_remap, view_remap,
+    RAY_CALLS, RAY_COUNT_SLOTS, RAY_COUNT_STRIDE, RAY_HIT, RAY_ODD, RAY_UNMAPPED, RAY_ZERO, SLOT_RAY_COUNT,
 };
 
 /// The loop limit without an override: 2^20.
@@ -240,6 +244,13 @@ pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// LDS atomics in loops that kept their meeting of the host waves under
+/// `VICTORY_LDS_LOOP_ATOMICS=1` because their order between the waves can be seen (r29), over the
+/// programs translated since the start (served from the cache: not counted).
+pub fn lds_loop_kept_count() -> u64 {
+    lower::LDS_LOOP_KEPT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The LDS switches from tn1 64d4931b over the programs translated since the start (served
 /// from the cache: not counted): LDS accesses given the console's bounds
 /// (`VICTORY_LDS_BOUNDS=1`), and LDS atomics in loops left without a meeting of the host
@@ -250,6 +261,15 @@ pub fn lds_switch_counts() -> [(bool, u64); 2] {
         (lower::lds_bounds(), lower::LDS_BOUNDED.load(Relaxed)),
         (lower::loop_atomics_on(), lower::LDS_LOOP_UNMET.load(Relaxed)),
     ]
+}
+
+/// Cube samples whose face operand is a cube array's (8 × slice + face; upstream issue #720)
+/// over the programs translated since the start and read with [`take_cube_samples`] (served
+/// from the cache: not counted): whether `VICTORY_CUBE_ARRAYS=1` samples their slice, the
+/// samples, the programs with any.
+pub fn cube_array_counts() -> (bool, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (lower::cube_arrays_on(), lower::CUBE_ARRAY_SITES.load(Relaxed), lower::CUBE_ARRAY_PROGRAMS.load(Relaxed))
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -718,7 +738,9 @@ fn emit_forms(
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // `VICTORY_WAVE_WIDE_MORE=<groups>` adds named programs to that list
+        // ([`wide_more`]); `VICTORY_WAVE_WIDE` set either way still decides alone.
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || wide_more(&c.digest), |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -851,6 +873,109 @@ fn emit_forms(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+}
+
+/// Programs that no form but the wave-wide one translates for 32-lane hosts, by the digest
+/// of their container (GTA VI 1.0.2.1), in groups for `VICTORY_WAVE_WIDE_MORE`. Each was
+/// translated offline with `VICTORY_WAVE_WIDE=1` (2026-11-28, `docs/findings-2026-11.md`):
+/// all of them translate; `CS_CollectTriangles(_Meshlets)` does not (its LDS is the whole
+/// 32 KiB) and is not listed. Without the switch their dispatches are dropped.
+const WIDE_MORE: [(&str, &[[u8; 16]]); 4] = [
+    // The water's own volumetric light, not tiled (`CS_TransmissionVolumetrics`,
+    // 6871d6e4b3ac9a10): the sibling of the Tiled programs already in the list above.
+    // Requested in every gameplay run on a 3070 (r25, r26) and dropped: the water
+    // has no light of its own depth there (dark, not turquoise).
+    ("water", &[[0xc4, 0x0b, 0xd9, 0x53, 0x09, 0x6e, 0x88, 0x25, 0xce, 0x64, 0x50, 0xb5, 0x53, 0xf1, 0x23, 0x5c]]),
+    // Projected decal trails (tyre marks, footprints) and liquid trails: the
+    // `*ProjDecalTrail*` builders and `CS_SpawnLiquidTrail_SampleDecalRaycastTriangleTest(_Nodes)`.
+    (
+        "trails",
+        &[
+            [0x79, 0x40, 0x35, 0x12, 0x91, 0x73, 0xe8, 0xc8, 0x98, 0x21, 0x5f, 0x25, 0xfa, 0x0f, 0xe1, 0xee],
+            [0x61, 0x17, 0x29, 0x40, 0xe7, 0x2a, 0x47, 0xc7, 0x7a, 0xd1, 0xe2, 0x6d, 0x9d, 0xed, 0x0a, 0xf1],
+            [0x6a, 0x1f, 0xea, 0x4a, 0x58, 0xb7, 0xdf, 0xb9, 0xb0, 0x86, 0x4d, 0x6c, 0x91, 0x47, 0x1c, 0x0d],
+            [0xa5, 0x6f, 0x41, 0x19, 0x7e, 0x2d, 0xa0, 0xad, 0xdc, 0x51, 0x6e, 0x6f, 0xa1, 0xf5, 0x60, 0x60],
+            [0x76, 0x89, 0x2e, 0x3e, 0x72, 0xc3, 0x2c, 0x65, 0x00, 0x24, 0x11, 0xc5, 0x53, 0x84, 0x09, 0x28],
+            [0x2c, 0xdc, 0x63, 0xc7, 0xd2, 0x2a, 0x4d, 0x1e, 0x2a, 0xc4, 0xb3, 0xf5, 0x78, 0xd0, 0x18, 0xe4],
+            [0x52, 0x93, 0xa9, 0xef, 0x18, 0x4f, 0xde, 0xd4, 0x87, 0x57, 0x97, 0xd7, 0x41, 0x46, 0xed, 0xf6],
+            [0xe1, 0xf3, 0xf4, 0x5f, 0x55, 0xad, 0xc2, 0x63, 0x42, 0x2c, 0x9d, 0x91, 0x61, 0xf7, 0x8b, 0x9d],
+        ],
+    ),
+    // Particles emitted from models and skinned meshes (`CS_Emit_Dynamic_Model*`,
+    // `CS_EmitCounts_Dynamic_Edge`).
+    (
+        "emit",
+        &[
+            [0x37, 0x0e, 0x87, 0xce, 0x06, 0x2b, 0x9a, 0x4d, 0xed, 0x2a, 0xa7, 0x90, 0xf9, 0xea, 0x6b, 0xfd],
+            [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2],
+            [0x52, 0x2f, 0xb6, 0xda, 0x61, 0xfb, 0x12, 0x1d, 0x78, 0x73, 0xc9, 0x1c, 0x06, 0x95, 0x95, 0x2c],
+            [0x19, 0xdb, 0x0c, 0x89, 0x92, 0xe7, 0xd7, 0x23, 0xcd, 0x74, 0x09, 0x56, 0xbc, 0x3b, 0xbc, 0x8c],
+            [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33],
+            [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e],
+            [0x02, 0x71, 0x2b, 0x98, 0x5c, 0x42, 0x9f, 0x85, 0x02, 0xb6, 0x1a, 0xbd, 0xc9, 0xb6, 0xfc, 0x64],
+        ],
+    ),
+    // The sun's shadow mask where hair is on screen
+    // (`CS_GenerateShadowMasks(HairOnly)_SampleHairScreenSpace`).
+    (
+        "hair",
+        &[
+            [0xc0, 0x3e, 0xff, 0x89, 0x06, 0xe3, 0xe5, 0x45, 0xfb, 0x89, 0x4f, 0x4b, 0xe4, 0x54, 0x91, 0xc2],
+            [0xea, 0xd5, 0x3d, 0x2b, 0x9c, 0x04, 0xa9, 0x1a, 0x11, 0xbe, 0xd4, 0xb8, 0x1d, 0x8a, 0xa4, 0x47],
+        ],
+    ),
+];
+
+/// Whether `set` (the value of `VICTORY_WAVE_WIDE_MORE`: group names of [`WIDE_MORE`]
+/// separated by commas, or `all`) names the program with this container digest.
+fn wide_more_in(set: &str, digest: &[u8; 16]) -> bool {
+    set.split(',').map(str::trim).filter(|g| !g.is_empty()).any(|g| {
+        WIDE_MORE
+            .iter()
+            .any(|(name, digests)| (g.eq_ignore_ascii_case("all") || g.eq_ignore_ascii_case(name)) && digests.contains(digest))
+    })
+}
+
+/// `VICTORY_WAVE_WIDE_MORE=<water,trails,emit,hair|all>` (unset: none, as before): these
+/// wave64 programs are taken wave-wide on 32-lane hosts like the volumetric light's tiled
+/// programs, instead of being refused (their dispatches dropped). The wave-wide form puts
+/// group barriers inside branches (runs 121-124 lost the card with two other programs so
+/// taken), so it stays opt-in per group. Part of the shader cache's key (`victory-gpu`).
+fn wide_more(digest: &[u8; 16]) -> bool {
+    static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| std::env::var("VICTORY_WAVE_WIDE_MORE").unwrap_or_default());
+    !set.is_empty() && wide_more_in(set, digest)
+}
+
+#[cfg(test)]
+mod wide_more_tests {
+    use super::{WIDE_MORE, wide_more_in};
+
+    const WATER: [u8; 16] = [0xc4, 0x0b, 0xd9, 0x53, 0x09, 0x6e, 0x88, 0x25, 0xce, 0x64, 0x50, 0xb5, 0x53, 0xf1, 0x23, 0x5c];
+
+    #[test]
+    fn wide_more_names_groups() {
+        let hair = WIDE_MORE[3].1[0];
+        assert!(wide_more_in("water", &WATER));
+        assert!(wide_more_in(" Water ", &WATER));
+        assert!(wide_more_in("trails,water", &WATER));
+        assert!(!wide_more_in("trails", &WATER));
+        assert!(!wide_more_in("", &WATER));
+        assert!(!wide_more_in("1", &WATER));
+        assert!(!wide_more_in("water", &hair));
+        assert!(wide_more_in("all", &hair));
+        assert!(!wide_more_in("all", &[0; 16]));
+    }
+
+    #[test]
+    fn wide_more_lists_are_distinct() {
+        let mut all: Vec<[u8; 16]> = WIDE_MORE.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+        let n = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), n, "a digest in two groups");
+        assert_eq!(n, 18);
+    }
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1158,6 +1283,10 @@ fn emit_program_plain(
             .map(|(n, &w)| {
                 let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
+                    // Comparison occupies the same filter field as min/max reduction.
+                    if comparison_filter_fix() {
+                        s.filter &= !0x180;
+                    }
                     s.filter |= 0x80;
                 }
                 s
@@ -1170,6 +1299,13 @@ fn emit_program_plain(
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size))
+}
+
+/// `VICTORY_COMPARISON_FILTER_FIX=1` replaces the reduction bits when an
+/// immediate sampler is used by a comparison instruction.
+fn comparison_filter_fix() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_COMPARISON_FILTER_FIX").is_some_and(|v| v == "1"))
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed
@@ -1793,7 +1929,8 @@ mod tests {
             0xBE81_0380u32, // s_mov_b32 s1, 0
             0xF40C_0000,
             0xFA00_0000, // s_load_dwordx8 s[0:7], s[0:1], null
-            0xBE88_0380, // s_mov_b32 s8, 0
+            0xBE88_03FF, // s_mov_b32 s8, 0x20000000 (minimum reduction)
+            0x2000_0000,
             0xBE89_0380, // s_mov_b32 s9, 0
             0xBE8A_0380, // s_mov_b32 s10, 0
             0xBE8B_0380, // s_mov_b32 s11, 0
@@ -1865,16 +2002,16 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
 
-        let sampler = StaticSampler::from_words([0; 4]);
+        let words = [0x2000_0000, 0, 0, 0];
+        let sampler = StaticSampler::from_words(words);
         let comparison = StaticSampler {
-            filter: sampler.filter | 0x80,
+            filter: if super::comparison_filter_fix() { 0x80 } else { 0x180 },
             ..sampler
         };
-        assert_eq!(out.samplers, [[0; 4]; 2]);
+        assert_eq!(out.samplers, [words; 2]);
         assert_eq!(out.static_samplers, [sampler, comparison]);
         #[cfg(windows)]
-        if let Some(path) = super::validator::Validator::default_path() {
-            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
             v.validate(&mut out.dxil.clone()).unwrap();
         }
     }

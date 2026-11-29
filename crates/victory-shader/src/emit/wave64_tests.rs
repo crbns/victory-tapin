@@ -1454,3 +1454,148 @@ fn independent_hlsl_group_any_scc_oracle() {
         assert_eq!(data, &expected);
     }
 }
+
+/// A console wave64 program of 64 threads (one console wave, two host waves of 32) going `s0`
+/// rounds of a loop every lane runs (a scalar count, so both host waves take as many rounds)
+/// over `atomics` (two words each) on LDS dword 0 with the data 1, then storing v4 (what a
+/// returning atomic gave in the last round) to dword t of the UAV.
+fn loop_of_atomics(atomics: &[[u32; 2]]) -> NativeProgram {
+    let mut words = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0: one dword for every lane
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xBE86_0380, // s_mov_b32 s6, 0
+    ];
+    for a in atomics {
+        words.extend_from_slice(a); // loop: the atomics
+    }
+    let back = -(2 * atomics.len() as i32 + 4) as i16 as u16 as u32;
+    words.extend_from_slice(&[
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8006_8106, // s_add_u32 s6, s6, 1
+        0xBF0A_0006, // s_cmp_lt_u32 s6, s0
+        0xBF85_0000 | back, // s_cbranch_scc1 loop
+        0xE070_1000,
+        0x8002_0403, // buffer_store_dword v4, v3, s[8:11], 0 offen
+    ]);
+    let mut native = native_of(&words, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+const DS_ADD_U32: [u32; 2] = [0xD800_0000, 0x0000_0201]; // ds_add_u32 v1, v2
+const DS_MAX_U32: [u32; 2] = [0xD820_0000, 0x0000_0201]; // ds_max_u32 v1, v2
+const DS_ADD_RTN_U32: [u32; 2] = [0xD880_0000, 0x0400_0201]; // ds_add_rtn_u32 v4, v1, v2
+
+/// The console and the host's two waves over a loop of LDS atomics on one dword (rounds of
+/// `ops`, every lane adding or maxing 1 + its lane number): what each lane's returning atomics
+/// gave, and the dword at the end. `order` says which host wave takes the next round when both
+/// could: the console takes each instruction for all 64 lanes before the next; without a
+/// meeting either host wave may run a whole loop ahead of the other.
+fn run_atomics(ops: &[&str], rounds: u32, order: &dyn Fn(u32, u32) -> usize) -> (Vec<Vec<u32>>, u32) {
+    let mut dword = 0u32;
+    let mut seen = vec![Vec::new(); 64];
+    let step = |lanes: std::ops::Range<u32>, op: &str, dword: &mut u32, seen: &mut Vec<Vec<u32>>| {
+        for t in lanes {
+            let v = 1 + t;
+            let old = *dword;
+            *dword = match op {
+                "ds_add_u32" | "ds_add_rtn_u32" => old.wrapping_add(v),
+                "ds_sub_u32" => old.wrapping_sub(v),
+                "ds_max_u32" => old.max(v << 12),
+                "ds_min_u32" => old.min(v),
+                "ds_inc_u32" => if old >= v { 0 } else { old + 1 },
+                other => panic!("{other}"),
+            };
+            if op.contains("_rtn") {
+                seen[t as usize].push(old);
+            }
+        }
+    };
+    // (instruction counters of the two host waves; the console: both at once)
+    let total = rounds * ops.len() as u32;
+    let mut at = [0u32; 2];
+    while at[0] < total || at[1] < total {
+        let w = if at[0] == total { 1 } else if at[1] == total { 0 } else { order(at[0], at[1]) };
+        let lanes = if w == 0 { 0..32 } else { 32..64 };
+        let op = ops[(at[w] % ops.len() as u32) as usize];
+        step(lanes, op, &mut dword, &mut seen);
+        at[w] += 1;
+    }
+    (seen, dword)
+}
+
+/// Dependent LDS atomics in a loop (code review of 2026-11-28): with
+/// `VICTORY_LDS_LOOP_ATOMICS=1` a loop's atomics go without a meeting of the two host waves
+/// only when no interleaving of those waves can be told from the console's order. The two
+/// host waves are compared, round by round, against the console's wave: in step (the
+/// console), the lower half a whole loop ahead, the upper half ahead, and turn about. For
+/// commuting atomics that return nothing every interleaving ends as the console's; an
+/// allocation counter (`ds_add_rtn_u32`) gives the halves values the console never gives,
+/// as do an add and a max that do not commute. [`lower::loop_atomics_independent`] must say
+/// exactly that.
+#[test]
+fn loop_atomics_go_without_a_meeting_only_where_their_order_cannot_be_seen() {
+    let console = |a: u32, b: u32| usize::from(b < a);
+    let ahead_low = |_: u32, _: u32| 0usize;
+    let ahead_high = |_: u32, _: u32| 1usize;
+    let turns = |a: u32, b: u32| usize::from((a + b) % 3 == 1);
+    let cases: [(&[&str], bool); 7] = [
+        (&["ds_add_u32"], true),
+        (&["ds_add_u32", "ds_sub_u32"], true),
+        (&["ds_max_u32", "ds_max_u32"], true),
+        (&["ds_add_rtn_u32"], false),
+        (&["ds_add_u32", "ds_max_u32"], false),
+        (&["ds_add_u32", "ds_add_rtn_u32"], false),
+        (&["ds_inc_u32"], false),
+    ];
+    for (ops, independent) in cases {
+        let want = run_atomics(ops, 3, &console);
+        let same = [&ahead_low as &dyn Fn(u32, u32) -> usize, &ahead_high, &turns]
+            .iter()
+            .all(|order| run_atomics(ops, 3, order) == want);
+        assert_eq!(same, independent, "{ops:?}: the host waves out of step");
+        assert_eq!(lower::loop_atomics_independent(ops.iter().copied()), independent, "{ops:?}");
+    }
+}
+
+/// [`lower::LdsOrder`] over loops of LDS atomics, and the lowering for 32-lane hosts: with
+/// `VICTORY_LDS_LOOP_ATOMICS=1` the loop of `ds_add_u32` goes without a meeting (a fence), the
+/// allocation counter (`ds_add_rtn_u32`) and the add beside a max keep theirs (counted); with
+/// `=all` every one of them goes without, as before r29; unset, all meet.
+#[test]
+fn dependent_loop_atomics_keep_the_meeting_of_the_host_waves() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cases: [(&[[u32; 2]], bool); 3] =
+        [(&[DS_ADD_U32], true), (&[DS_ADD_RTN_U32], false), (&[DS_ADD_U32, DS_MAX_U32], false)];
+    for (atomics, independent) in cases {
+        let native = loop_of_atomics(atomics);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        for mode in [0u8, 1, 2] {
+            let was = lower::TEST_LOOP_ATOMICS.replace(Some(mode));
+            let order = lower::lds_order(&p, &st);
+            let (looped, kept) = (order.looped.len(), order.looped_kept.len());
+            let (unmet, held) = (lower::LDS_LOOP_UNMET.load(Relaxed), lower::LDS_LOOP_KEPT.load(Relaxed));
+            let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+            let unmet = lower::LDS_LOOP_UNMET.load(Relaxed) - unmet;
+            let held = lower::LDS_LOOP_KEPT.load(Relaxed) - held;
+            lower::TEST_LOOP_ATOMICS.set(was);
+            assert_eq!(wave, Some(32), "{atomics:x?} mode {mode}");
+            let n = atomics.len();
+            let free = mode == 2 || mode == 1 && independent;
+            // (the order itself: `looped` is asked for by the lowering only when the switch is on)
+            assert_eq!((looped, kept), if mode == 2 || independent { (n, 0) } else { (0, n) }, "{atomics:x?} mode {mode}");
+            assert_eq!(unmet, if free { n as u64 } else { 0 }, "{atomics:x?} mode {mode}: without a meeting");
+            assert_eq!(held, if mode == 1 && !independent { n as u64 } else { 0 }, "{atomics:x?} mode {mode}: kept");
+        }
+        // a program checked to take its host waves out of step (`CS_SortRayTiles`): as `=all`
+        let was = lower::TEST_LOOP_ATOMICS.replace(Some(1));
+        let order = super::with_program("a1bf269d5b19f025ffff", || lower::lds_order(&p, &st));
+        lower::TEST_LOOP_ATOMICS.set(was);
+        assert_eq!((order.looped.len(), order.looped_kept.len()), (atomics.len(), 0), "{atomics:x?} verified");
+    }
+}

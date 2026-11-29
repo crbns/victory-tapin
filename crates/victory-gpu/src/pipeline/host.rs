@@ -919,8 +919,12 @@ impl HostPipeline {
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
+                    if uav && slot == victory_shader::emit::SLOT_RAY_COUNT {
+                        // `VICTORY_RAY_COUNT=1`: the log names its record by this program.
+                        crate::raycount::register(shader);
+                    }
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_RAY_COUNT
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES

@@ -94,7 +94,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
-            if (record[0] > 65535u) {
+            bool filled = record[0] <= 65535u;
+            if (!filled) {
                 record[0] = 0;
                 record[1] = 0;
                 record[2] = 0;
@@ -102,6 +103,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             asked = record[0];
             record[1] = min(record[1], 1u);
             record[2] = min(record[2], 1u);
+            // The console takes X alone (`VICTORY_MESH_X_ONLY=1`, tn1 #996).
+            if (MESH_X_ONLY && filled) {
+                record[1] = 1u;
+                record[2] = 1u;
+            }
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;

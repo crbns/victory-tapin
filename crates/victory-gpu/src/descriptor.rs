@@ -1560,12 +1560,17 @@ pub(crate) fn make_waiting() {
             let Some(index) = heap.index(handle) else {
                 continue;
             };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
-                _ => false,
+            let (same, shader) = match view(handle) {
+                Some(View::Shader(r, _)) => (r == resource, true),
+                Some(View::Unordered(r, _, _)) => (r == resource, false),
+                _ => (false, false),
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                // (r35, `VICTORY_TEXTURE_SAFE_SHOW`: a shader view as the
+                // title's write, so that the slot shows the copy once its
+                // upload has run, not before: lists sent earlier read the
+                // slot by index.)
+                host.mirror(index, handle, !(shader && crate::texture::safe::safe_show()));
             }
         }
     }
@@ -1737,10 +1742,76 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
+    match words(desc) {
+        Some([lo, hi, size, _]) => {
+            let address = u64::from(lo) | u64::from(hi) << 32;
+            record(handle, View::Constant(address, size));
+        }
+        None => null_cbv_at(handle, null_cbv()),
     }
+}
+
+/// `VICTORY_NULL_CBV=1` (off by default): a constant buffer view created
+/// without a description (a null view) is recorded as one, a constant view
+/// of nothing (`View::Constant(0, 0)`, whose host slot is a null view). Off,
+/// as before, nothing is recorded: the slot keeps the view it had, and the
+/// draws and table copies that read it get the previous object's constants.
+///
+/// Port of Xeltax/VIcky `fx-heapmap` 20c03fc8 (PR #18 by coldek, from
+/// upstream issue #1916 by Calvix2k; GPL-3.0), which adds a
+/// `View::NullConstant` for it; here the existing constant view of address 0
+/// stands for it. For the lime vehicles: "the records of another vehicle"
+/// (`docs/findings-2026-11.md`).
+fn null_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NULL_CBV").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("null constant buffer views are recorded as null (VICTORY_NULL_CBV)");
+        }
+        on
+    })
+}
+
+/// Null constant buffer views the title created since the start.
+pub(crate) static NULL_CBVS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Slots the title nulled with [`create_cbv`] while [`null_cbv`] is off,
+/// with the record they held then: if a slot still holds it, it shows the
+/// view from before the null (for the livery probe). At most 65,536 slots
+/// are kept; past that the oldest knowledge is dropped all at once.
+static NULLED: std::sync::Mutex<Option<std::collections::HashMap<u64, [u32; 3]>>> = std::sync::Mutex::new(None);
+
+/// A null constant buffer view at `handle`: recorded (`on`), or noted.
+fn null_cbv_at(handle: u64, on: bool) {
+    NULL_CBVS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if handle == 0 {
+        return;
+    }
+    if on {
+        record(handle, View::Constant(0, 0));
+        return;
+    }
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    let held = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let mut nulled = NULLED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = nulled.get_or_insert_with(Default::default);
+    if map.len() >= 65_536 {
+        map.clear();
+    }
+    map.insert(handle, held);
+}
+
+/// Whether the title nulled the constant buffer view at `handle` and the
+/// slot still holds the view it had before (`Some(true)`: the draw reads
+/// another object's constants), or was written since (`Some(false)`);
+/// `None` if it was not nulled (or that was forgotten).
+pub(crate) fn nulled_still_old(handle: u64) -> Option<bool> {
+    let nulled = NULLED.lock().unwrap_or_else(|e| e.into_inner());
+    let held = *nulled.as_ref()?.get(&handle)?;
+    // SAFETY: a slot the title wrote a view into.
+    let now = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    Some(now == held)
 }
 
 /// Device method.
@@ -2488,5 +2559,26 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// A null constant buffer view: recorded as a view of nothing with
+    /// `VICTORY_NULL_CBV`, else noted, the slot keeping the view it had.
+    #[test]
+    fn a_null_constant_view_is_recorded_or_noted() {
+        let null = std::ptr::null();
+        let heap = vec![0u64; 4 * 2];
+        let (s0, s1) = (heap.as_ptr() as u64, heap.as_ptr() as u64 + 32);
+        create_cbv(null, &[0x1000, 1, 256, 0], s0);
+        create_cbv(null, &[0x2000, 1, 256, 0], s1);
+        assert_eq!(nulled_still_old(s0), None);
+        // Off: the slot keeps its view, and it is known to be stale.
+        null_cbv_at(s0, false);
+        assert_eq!(view(s0), Some(View::Constant(0x1_0000_1000, 256)));
+        assert_eq!(nulled_still_old(s0), Some(true));
+        create_cbv(null, &[0x3000, 1, 256, 0], s0);
+        assert_eq!(nulled_still_old(s0), Some(false), "written again since");
+        // On: a constant view of nothing.
+        null_cbv_at(s1, true);
+        assert_eq!(view(s1), Some(View::Constant(0, 0)));
     }
 }

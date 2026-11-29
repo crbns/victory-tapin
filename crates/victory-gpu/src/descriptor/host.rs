@@ -340,7 +340,9 @@ struct Flip {
 /// second.
 pub(crate) fn show_after() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0") || crate::texture::safe::safe_show()
+    })
 }
 
 /// Whether a title slot that would show a texture made while submissions
@@ -612,6 +614,48 @@ pub(crate) fn flip_now() {
 /// Since the start: slots made from their new view after its upload had run,
 /// and those the title had written again by then.
 pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// r35 (`crate::texture::safe`): whether `view` shows a texture the title
+/// fills whose host copy holds the title's bytes yet: `Some(true)` landed,
+/// `Some(false)` its first upload has not run (or, with `make` false, it has
+/// no copy yet: the one made for it would be a fresh piece of a block);
+/// `None`: not such a texture (a buffer, one the host writes, one the card
+/// copied into). With `make`, the copy is made as [`make`] would make it.
+fn landed(view: &View, make: bool) -> Option<bool> {
+    let shader = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view),
+        View::Shader(..) => Some(view.clone()),
+        _ => None,
+    };
+    let Some(View::Shader(resource, _)) = shader else {
+        return None;
+    };
+    let this = resource as crate::object::This;
+    if crate::resource::buffer_bytes(this).is_some()
+        || !crate::resource::title_fills(this)
+        || crate::texture::host_wrote(resource)
+    {
+        return None;
+    }
+    let copy = if make { crate::resource::host_copy(this) } else { crate::resource::made_copy(this) };
+    match copy {
+        Some(copy) => Some(copy.landed()),
+        None if make => None,
+        None => Some(false),
+    }
+}
+
+/// r35: slots that show another texture than their own
+/// (`VICTORY_KEEP_SHOWN`), by heap and slot: the record they show, the
+/// title's slot, since when (ms). Kept while `crate::texture::safe::on`.
+struct Substitute {
+    shown: u64,
+    handle: u64,
+    since: u64,
+}
+
+static SUBSTITUTES: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u32), Substitute>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
@@ -1312,6 +1356,31 @@ impl TextureQueue {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
         for (&index, w) in &self.slots {
+            Self::due_and_census_of(frame, index, w, &mut due, &mut c);
+        }
+        (due, c)
+    }
+
+    /// [`TextureQueue::due_and_census`] of up to `most` slots from slot
+    /// `from` on, added to `due` and `c` (all but the count of slots, `c[0]`):
+    /// the slot to go on from, if any is left (r35,
+    /// `VICTORY_QUEUE_SCAN_CHUNK`: the lock is let go between parts).
+    fn due_and_census_part(&self, frame: u64, from: u32, most: usize, due: &mut Due, c: &mut [u64; 6]) -> Option<u32> {
+        let mut taken = 0;
+        for (&index, w) in self.slots.range(from..) {
+            if taken == most {
+                return Some(index);
+            }
+            taken += 1;
+            Self::due_and_census_of(frame, index, w, due, c);
+        }
+        None
+    }
+
+    /// What slot `index`, waiting as `w`, adds to the slots due at `frame`
+    /// and to the counts ([`TextureQueue::due_and_census`]).
+    fn due_and_census_of(frame: u64, index: u32, w: &Waiting, due: &mut Due, c: &mut [u64; 6]) {
+        {
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
                 c[3] += 1;
@@ -1328,13 +1397,17 @@ impl TextureQueue {
                 if w.looks > 0 || w.mapped > 0 {
                     // (Only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped.)
-                    due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
+                    let checked = Some(w.checked).filter(|c| c.2 != 0);
+                    if checked.is_some() {
+                        due.rechecks_due += 1;
+                        due.oldest_recheck = due.oldest_recheck.max(frame.saturating_sub(w.due));
+                    }
+                    due.again.push((w.written, index, w.write, checked, w.due));
                 } else {
                     due.fresh.push((w.written, index, w.write));
                 }
             }
         }
-        (due, c)
     }
 }
 
@@ -1361,11 +1434,103 @@ pub(crate) enum Told {
 
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
 /// (frame written, slot, write number) of those looked at before, with what
-/// [`TextureQueue::checked`] says of them, and of the others.
+/// [`TextureQueue::checked`] says of them and the frame they were due from,
+/// and of the others; and of the slots uploaded whole that wait for a look
+/// again, how many are due and the frames the longest due of them has
+/// waited since it was due.
 #[derive(Default)]
 struct Due {
-    again: Vec<(u64, u32, u64, Option<Checked>)>,
+    again: Vec<(u64, u32, u64, Option<Checked>, u64)>,
     fresh: Vec<(u64, u32, u64)>,
+    rechecks_due: u64,
+    oldest_recheck: u64,
+}
+
+/// The share in percent of a pass's slots kept for the longest due of the
+/// slots uploaded whole that wait for a look again (`VICTORY_RECHECK_SHARE=
+/// <percent>`, 1-100; off, 0 or unset: none kept, as before).
+///
+/// With `VICTORY_QUEUE_FRESH_FIRST=1` those looks come after every slot
+/// never served and every first-upload retry, and the pass takes at most
+/// 4,096 slots (`draw.rs`): a streaming backlog that fills the pass with
+/// the first two kinds postpones the looks, and so a texture the title
+/// fills again at the same address after its upload, for as long as the
+/// backlog lasts (code review 2026-11-28, "Texture rechecks can starve").
+/// With a share, `ceil(max * share / 100)` of the pass's slots (at most as
+/// many as such looks are due) go to the longest due of them, spread
+/// evenly through the pass (the longest due first), so a pass cut short by
+/// its time or bytes still reaches its share. The rest keep their order.
+/// Without `VICTORY_QUEUE_FRESH_FIRST` the share is taken from those looks
+/// among the slots looked at before, and the other looks stay there.
+pub(crate) fn recheck_share() -> u32 {
+    static SHARE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| parse_recheck_share(std::env::var("VICTORY_RECHECK_SHARE").ok().as_deref()))
+}
+
+/// [`recheck_share`] of the switch's value.
+fn parse_recheck_share(value: Option<&str>) -> u32 {
+    let Some(v) = value.map(str::trim) else {
+        return 0;
+    };
+    if v.eq_ignore_ascii_case("off") {
+        return 0;
+    }
+    v.trim_end_matches('%').trim().parse::<u32>().map_or(0, |p| p.min(100))
+}
+
+/// The slots of a pass of `max` kept for looks again, of `rechecks` due,
+/// with share `share` ([`recheck_share`]).
+fn recheck_quota(max: usize, share: u32, rechecks: usize) -> usize {
+    if share == 0 || rechecks == 0 || max == 0 {
+        return 0;
+    }
+    max.saturating_mul(share as usize).div_ceil(100).min(rechecks).min(max)
+}
+
+/// For the recheck line ([`recheck_line`]): at the last pass, the frames
+/// the longest due look again had waited since it was due and how many
+/// were due (set); since the start, the slots given to looks again by
+/// [`recheck_share`], the nanoseconds spent ordering the slots due, the
+/// most of them in one ordering since the last line, and the orderings.
+pub(crate) static RECHECK_QUEUE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`RECHECK_QUEUE`] at the last line, and when (ms).
+static RECHECK_BEFORE: std::sync::Mutex<Option<(u64, [u64; 4])>> = std::sync::Mutex::new(None);
+
+/// Every five seconds (with the texture queue's room line), with
+/// `VICTORY_RECHECK_SHARE` or `VICTORY_TEXTURE_STATS=1`: how the looks
+/// again of slots uploaded whole are served.
+pub(crate) fn recheck_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let share = recheck_share();
+    if share == 0 && !crate::texstats::on() {
+        return;
+    }
+    let q = &RECHECK_QUEUE;
+    let [unchanged, changed] = crate::draw::HEAP_TEXTURES_RECHECKED.each_ref().map(|c| c.load(Relaxed));
+    let now = [unchanged + changed, q[2].load(Relaxed), q[3].load(Relaxed), q[5].load(Relaxed)];
+    let most = q[4].swap(0, Relaxed);
+    let now_ms = crate::host::now_ms();
+    let (ms, d) = {
+        let mut before = RECHECK_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, then) = before.unwrap_or((now_ms, [0; 4]));
+        *before = Some((now_ms, now));
+        (now_ms.saturating_sub(at), std::array::from_fn::<u64, 4, _>(|i| now[i].saturating_sub(then[i])))
+    };
+    tracing::info!(
+        "texture rechecks (VICTORY_RECHECK_SHARE={share}%): the longest due waited {} frames, {} due at the last pass; \
+         over {:.1} s: {} done ({} since the start: {unchanged} unchanged, {changed} changed and uploaded again), {} slots kept \
+         for them by the share; ordering the slots due: {} times, {:.1} us each, at most {:.1} us",
+        q[0].load(Relaxed),
+        q[1].load(Relaxed),
+        ms as f64 / 1000.0,
+        d[0],
+        now[0],
+        d[1],
+        d[3],
+        d[2] as f64 / 1000.0 / d[3].max(1) as f64,
+        most as f64 / 1000.0,
+    );
 }
 
 impl Due {
@@ -1378,7 +1543,7 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        self.ordered_as(max, fresh_first(), queue_turns())
+        self.ordered_as(max, fresh_first(), queue_turns(), recheck_share())
     }
 
     /// [`Due::ordered`]; with `fresh_first` ([`fresh_first`]) the slots
@@ -1388,16 +1553,35 @@ impl Due {
     /// them left ahead of the fresh ones) and the fresh ones are served one
     /// of each in turn, a slot looked at before first, each kind newest and
     /// oldest write in turns; without it every slot looked at before comes
-    /// first, newest write first.
-    fn ordered_as(self, max: usize, fresh_first: bool, turns: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        let Due { mut again, mut fresh } = self;
+    /// first, newest write first. With `share` ([`recheck_share`]) the
+    /// longest due of the slots uploaded whole and only looked at again get
+    /// that share of the `max` slots, spread through the order.
+    fn ordered_as(self, max: usize, fresh_first: bool, turns: bool, share: u32) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let Due { mut again, mut fresh, .. } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         // (Looked at again because their memory was not there or only in
         // part: those still wait for their first whole upload.)
-        let (rechecks, again): (Vec<_>, Vec<_>) =
-            if fresh_first { again.into_iter().partition(|a| a.3.is_some()) } else { (Vec::new(), again) };
+        let (mut rechecks, mut again): (Vec<_>, Vec<_>) =
+            if fresh_first || share > 0 { again.into_iter().partition(|a| a.3.is_some()) } else { (Vec::new(), again) };
+        // The share of the looks again: the longest due first (then the
+        // oldest write); the others stay newest write first.
+        let quota = recheck_quota(max, share, rechecks.len());
+        let mut kept = Vec::new();
+        if quota > 0 {
+            rechecks.sort_unstable_by(|a, b| a.4.cmp(&b.4).then(a.2.cmp(&b.2)));
+            kept = rechecks.drain(..quota).map(|r| (r.1, r.2, r.3)).collect();
+            rechecks.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+            RECHECK_QUEUE[2].fetch_add(quota as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !fresh_first {
+            // (Without fresh first, the looks not kept stay where they were:
+            // among the slots looked at before.)
+            again.append(&mut rechecks);
+            again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        }
+        let max = max - quota;
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(again.len() + fresh.len() + rechecks.len()));
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(order.capacity());
         let fresh_turns = newest_and_oldest(fresh.len()).map(|i| (fresh[i].1, fresh[i].2, None));
@@ -1415,7 +1599,7 @@ impl Due {
                 }
             }
         } else {
-            for &(_, index, write, checked) in &again {
+            for &(_, index, write, checked, _) in &again {
                 order.push((index, write));
                 known.push(checked);
             }
@@ -1427,7 +1611,7 @@ impl Due {
                 known.push(checked);
             }
         }
-        for &(_, index, write, checked) in &rechecks {
+        for &(_, index, write, checked, _) in &rechecks {
             if order.len() >= max {
                 break;
             }
@@ -1437,8 +1621,45 @@ impl Due {
         order.truncate(max);
         known.truncate(order.len());
         known.resize(order.len(), None);
-        (order, known)
+        if kept.is_empty() {
+            return (order, known);
+        }
+        spread(order, known, kept)
     }
+}
+
+/// `order` (with `known` beside it) with `kept` spread evenly through it:
+/// the first of `kept` first, then one every `(order + kept) / kept`
+/// places, so a pass cut short still reaches its share.
+fn spread(
+    order: Vec<(u32, u64)>,
+    known: Vec<Option<Checked>>,
+    kept: Vec<(u32, u64, Option<Checked>)>,
+) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+    let total = order.len() + kept.len();
+    let q = kept.len();
+    let mut out = Vec::with_capacity(total);
+    let mut out_known = Vec::with_capacity(total);
+    let mut main = order.into_iter().zip(known);
+    let mut kept = kept.into_iter();
+    let mut emitted = 0usize;
+    for i in 0..total {
+        // (The kept ones so far at most their share of the places so far.)
+        if emitted * total <= i * q
+            && let Some((index, write, checked)) = kept.next()
+        {
+            emitted += 1;
+            out.push((index, write));
+            out_known.push(checked);
+        } else if let Some((slot, knew)) = main.next() {
+            out.push(slot);
+            out_known.push(knew);
+        } else if let Some((index, write, checked)) = kept.next() {
+            out.push((index, write));
+            out_known.push(checked);
+        }
+    }
+    (out, out_known)
 }
 
 /// Positions `0..n` of a list sorted newest first, the newest and the
@@ -2296,6 +2517,7 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
+        crate::vram::descriptors(&heap, crate::vram::Kind::DescriptorHeap, size, step, true);
         tracing::debug!(count, sampler, "host descriptor heap");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
@@ -2315,6 +2537,7 @@ impl HostHeap {
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
+                crate::vram::resource(&buffer, crate::vram::Kind::ViewMap, 0);
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
@@ -2324,6 +2547,7 @@ impl HostHeap {
             // reads goes through it), else in the PC's.
             let (buffer, data) = host.mapped_card_buffer(bytes, false).or_else(|| host.upload_buffer(bytes))?;
             crate::host::name(&buffer, || "view map: host view-heap slot by view index".to_owned());
+            crate::vram::resource(&buffer, crate::vram::Kind::ViewMap, 0);
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             Some((super::remap::ViewMap::new(l, data as usize), buffer, gpu))
@@ -2622,9 +2846,43 @@ impl HostHeap {
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
+        use std::sync::atomic::Ordering::Relaxed;
+        let (due, census) = match crate::texture::safe::queue_scan_chunk() {
+            None => self.queue(super::queue_site::DUE).due_and_census(frame),
+            Some(chunk) => self.due_in_parts(frame, chunk),
+        };
+        RECHECK_QUEUE[0].store(due.oldest_recheck, Relaxed);
+        RECHECK_QUEUE[1].store(due.rechecks_due, Relaxed);
+        // (Ordered after the queue's lock is let go: timed for the line.)
+        let began = std::time::Instant::now();
         let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered(max) };
+        let took = began.elapsed().as_nanos() as u64;
+        RECHECK_QUEUE[3].fetch_add(took, Relaxed);
+        RECHECK_QUEUE[4].fetch_max(took, Relaxed);
+        RECHECK_QUEUE[5].fetch_add(1, Relaxed);
         (order, known, census)
+    }
+
+    /// [`TextureQueue::due_and_census`] in parts of `chunk` slots, the queue's
+    /// lock taken for each (r35, `VICTORY_QUEUE_SCAN_CHUNK`): a pass took it
+    /// for 1.2 ms over 26,000 slots after a teleport, while the title's
+    /// threads that write slots waited 1.1 s in 5 s for it. A slot written
+    /// meanwhile is told apart by its write number, as one written after the
+    /// whole scan is.
+    fn due_in_parts(&self, frame: u64, chunk: usize) -> (Due, [u64; 6]) {
+        let mut due = Due::default();
+        let mut c = [0u64; 6];
+        let mut from = Some(0u32);
+        let mut first = true;
+        while let Some(at) = from {
+            let queue = self.queue(super::queue_site::DUE);
+            if first {
+                c[0] = queue.slots.len() as u64;
+                first = false;
+            }
+            from = queue.due_and_census_part(frame, at, chunk, &mut due, &mut c);
+        }
+        (due, c)
     }
 
     /// The write of the entry the queue holds for title slot `index`, by its
@@ -3038,6 +3296,11 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
+            // r35: a copy that moved or grew is remade after its upload ran.
+            if crate::texture::safe::on() && landed(&view, false) == Some(false) {
+                use crate::texture::safe::{U_REMADE, UNLANDED};
+                UNLANDED[U_REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
                 self.keep(slot, kept);
@@ -3139,10 +3402,18 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => kin.kept(keep_shown()),
-            });
+            let k = old.as_ref().map(|old| kin(old, &view));
+            let other = k.is_some_and(|k| k != Kin::Same && k.kept(keep_shown()));
+            // (r35: another texture only as `VICTORY_TEXTURE_SUBSTITUTE_MS` lets it.)
+            let kept = k == Some(Kin::Same) || (other && crate::texture::safe::substitute_allowed());
+            if other && shown != 0 {
+                if kept {
+                    self.note_substitute(index, shown, handle);
+                } else {
+                    use crate::texture::safe::{SUB_NEUTRAL, SUBS};
+                    SUBS[SUB_NEUTRAL].fetch_add(1, Relaxed);
+                }
+            }
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -3185,7 +3456,11 @@ impl HostHeap {
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
+            && crate::resource::host_resource(resource as crate::object::This).is_some_and(|texture| {
+                crate::pool::fresh(&texture)
+                    || (crate::texture::safe::safe_show()
+                        && crate::resource::made_copy(resource as crate::object::This).is_some_and(|c| !c.landed()))
+            })
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
             return self.texture_slot_show_after(list, index, handle);
@@ -3358,6 +3633,8 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        // r35: flips put off until their copy's first upload has run.
+        let mut again = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -3385,6 +3662,27 @@ impl HostHeap {
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
                 }
+            }
+            // r35 (`crate::texture::safe`): a flip of `VICTORY_SHOW_NEW_LATER`
+            // waits for the lists begun before the copy was made, not for its
+            // upload: shown now, a fresh copy shows what its piece of the
+            // block held. With `VICTORY_TEXTURE_SAFE_SHOW=1` it waits for the
+            // upload (the texture pass makes it) for some frames, then is
+            // left to the pass, which shows the slot after its own upload.
+            if crate::texture::safe::on() && landed(&view, false) == Some(false) {
+                use crate::texture::safe::{FLIP_WAIT_FRAMES, S_FLIP_GIVEN_UP, S_FLIP_LATER, SAFE, U_FLIP, UNLANDED};
+                if crate::texture::safe::safe_show()
+                    && let Some(since) = f.late
+                {
+                    if crate::frame::current().saturating_sub(since) < FLIP_WAIT_FRAMES {
+                        SAFE[S_FLIP_LATER].fetch_add(1, Relaxed);
+                        again.push(Flip { after: crate::host::submissions().0, ..f });
+                    } else {
+                        SAFE[S_FLIP_GIVEN_UP].fetch_add(1, Relaxed);
+                    }
+                    continue;
+                }
+                UNLANDED[U_FLIP].fetch_add(1, Relaxed);
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
@@ -3419,6 +3717,9 @@ impl HostHeap {
             }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
+        if !again.is_empty() {
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(again);
+        }
         flipped + late_flipped
     }
 
@@ -3984,6 +4285,25 @@ impl HostHeap {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Diagnostics (`VICTORY_DEPTH_TRACE`, `crate::depthtrace`): the slots
+    /// that keep the host object at address `raw`, at most `most`, and how
+    /// many in all. Compared by address, no reference taken; a slot busy
+    /// now is passed by.
+    pub(crate) fn slots_keeping(&self, raw: usize, most: usize) -> (Vec<u32>, usize) {
+        use windows::core::Interface;
+        let (mut out, mut n) = (Vec::new(), 0);
+        for (i, slot) in self.kept.iter().enumerate() {
+            let Ok(kept) = slot.try_lock() else { continue };
+            if kept.as_ref().is_some_and(|k| k.as_raw() as usize == raw) {
+                n += 1;
+                if out.len() < most {
+                    out.push(i as u32);
+                }
+            }
+        }
+        (out, n)
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
@@ -4527,14 +4847,60 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
-                    let kept = kin.kept(keep_shown());
+                    let wanted = kin.kept(keep_shown());
+                    // (r35: not at all with `VICTORY_TEXTURE_SUBSTITUTE_MS=0`.)
+                    let kept = wanted && crate::texture::safe::substitute_allowed();
                     rewritten(kin, kept);
                     if kept {
+                        self.note_substitute(index, shown, handle);
+                        drop(held);
+                        self.unmake_stale(index, stale);
+                        return Some(view);
+                    }
+                    if wanted {
+                        use crate::texture::safe::{SUB_NEUTRAL, SUBS};
+                        SUBS[SUB_NEUTRAL].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.show_neutral(index, &view);
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
                     }
                 }
+            }
+            // r35 (`VICTORY_TEXTURE_SAFE_SHOW=1`, `crate::texture::safe`): a
+            // texture whose host copy's first upload has not run is not shown:
+            // that copy is a fresh piece of a block, which holds the bytes of
+            // the textures placed there before. The slot shows what it showed
+            // (an earlier view of the texture, or another texture as long as
+            // `VICTORY_TEXTURE_SUBSTITUTE_MS` lets it) or the neutral texture;
+            // the texture pass uploads it (its copy is made, so it does so
+            // with the card full as well) and shows it when the upload has run.
+            if !later
+                && !self.sampler
+                && crate::texture::safe::safe_show()
+                && is_texture_view(&view)
+                && landed(&view, true) == Some(false)
+            {
+                use crate::texture::safe::{S_WRITE, SAFE, SUB_NEUTRAL, SUBS};
+                use std::sync::atomic::Ordering::Relaxed;
+                let old = view_at(shown as u32, (shown >> 32) as u32);
+                let k = old.as_ref().map(|old| kin(old, &view));
+                let other = k.is_some_and(|k| k != Kin::Same && k.kept(keep_shown()));
+                let kept = shown != 0 && (k == Some(Kin::Same) || (other && crate::texture::safe::substitute_allowed()));
+                if kept {
+                    if other {
+                        self.note_substitute(index, shown, handle);
+                    }
+                } else {
+                    if other {
+                        SUBS[SUB_NEUTRAL].fetch_add(1, Relaxed);
+                    }
+                    self.show_neutral(index, &view);
+                }
+                SAFE[S_WRITE].fetch_add(1, Relaxed);
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
             }
             // A texture made while lists sent before it may still run: those
             // read this slot by index, and must not find it ([`show_new_later`]).
@@ -4555,10 +4921,18 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => kin.kept(keep_shown()),
-                });
+                let k = old.as_ref().map(|old| kin(old, &view));
+                let other = k.is_some_and(|k| k != Kin::Same && k.kept(keep_shown()));
+                // (r35: another texture only as `VICTORY_TEXTURE_SUBSTITUTE_MS` lets it.)
+                let kept = k == Some(Kin::Same) || (other && crate::texture::safe::substitute_allowed());
+                if other && shown != 0 {
+                    if kept {
+                        self.note_substitute(index, shown, handle);
+                    } else {
+                        use crate::texture::safe::{SUB_NEUTRAL, SUBS};
+                        SUBS[SUB_NEUTRAL].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -4580,6 +4954,16 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
+            }
+            // r35: made from a host copy whose first upload has not run.
+            if !later
+                && !self.sampler
+                && crate::texture::safe::on()
+                && is_texture_view(&view)
+                && landed(&view, false) == Some(false)
+            {
+                use crate::texture::safe::{U_DRAW, U_WRITE, UNLANDED};
+                UNLANDED[if for_draw { U_DRAW } else { U_WRITE }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
@@ -4609,6 +4993,96 @@ impl HostHeap {
         self.made.get(index).unwrap_or(0) == 0
     }
 
+    /// r35: slot `index` shows the neutral texture for `view` (a null view
+    /// of its kind if it has none) until its own is shown. Under the lock of
+    /// `made`.
+    fn show_neutral(&self, index: u32, view: &View) {
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        let kept = neutral_for(view, self.at(index));
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, kept);
+    }
+
+    /// r35: slot `index`, whose title slot is at `handle`, goes on showing
+    /// record `shown`, another texture than its own (`VICTORY_KEEP_SHOWN`):
+    /// noted for [`HostHeap::texture_substitutes_expire`].
+    fn note_substitute(&self, index: u32, shown: u64, handle: u64) {
+        if !crate::texture::safe::on() || shown == 0 {
+            return;
+        }
+        let own = (std::ptr::from_ref(self) as usize, index);
+        let mut subs = SUBSTITUTES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sub) = subs.get_mut(&own)
+            && sub.shown == shown
+        {
+            sub.handle = handle;
+            return;
+        }
+        subs.insert(own, Substitute { shown, handle, since: crate::host::coarse_ms() });
+        crate::texture::safe::SUBS[crate::texture::safe::SUB_BEGUN].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// r35, from the texture pass: the slots of this heap that show another
+    /// texture than their own are looked at. Those that show their own, or
+    /// something else, now are let go of; those older than
+    /// `VICTORY_TEXTURE_SUBSTITUTE_MS` are given the neutral texture (their
+    /// own is shown once its upload has run, as any slot shown late: the
+    /// texture pass holds them). That lets go of the other texture's host
+    /// copy too, which the slot held. Counts for `crate::texture::safe`.
+    pub(crate) fn texture_substitutes_expire(&self) {
+        use crate::texture::safe::{SUB_ENDED, SUB_ENDED_MS, SUB_EXPIRED, SUBS, SUBS_NOW};
+        use std::sync::atomic::Ordering::Relaxed;
+        if !crate::texture::safe::on() || self.sampler {
+            return;
+        }
+        let own = std::ptr::from_ref(self) as usize;
+        let mine: Vec<(u32, u64, u64, u64)> = {
+            let subs = SUBSTITUTES.lock().unwrap_or_else(|e| e.into_inner());
+            subs.iter()
+                .filter(|&(&(heap, _), _)| heap == own)
+                .map(|(&(_, index), s)| (index, s.shown, s.handle, s.since))
+                .collect()
+        };
+        if mine.is_empty() {
+            SUBS_NOW[0].store(0, Relaxed);
+            SUBS_NOW[1].store(0, Relaxed);
+            return;
+        }
+        let now = crate::host::coarse_ms();
+        let limit = crate::texture::safe::substitute_ms();
+        let mut gone = Vec::new();
+        let mut oldest = 0;
+        for (index, shown, handle, since) in mine {
+            let age = now.saturating_sub(since);
+            let _made = self.made.lock(index);
+            let made = self.made.get(index).unwrap_or(0);
+            let key = record_key(handle);
+            if made != shown || key == made || key == 0 {
+                SUBS[SUB_ENDED].fetch_add(1, Relaxed);
+                SUBS[SUB_ENDED_MS].fetch_add(age, Relaxed);
+                gone.push(index);
+                continue;
+            }
+            if limit.is_some_and(|ms| age >= ms) {
+                if let Some(view) = view_at(key as u32, (key >> 32) as u32) {
+                    self.show_neutral(index, &view);
+                    SUBS[SUB_EXPIRED].fetch_add(1, Relaxed);
+                }
+                gone.push(index);
+                continue;
+            }
+            oldest = oldest.max(age);
+        }
+        let mut subs = SUBSTITUTES.lock().unwrap_or_else(|e| e.into_inner());
+        for index in gone {
+            subs.remove(&(own, index));
+        }
+        SUBS_NOW[0].store(subs.len() as u64, Relaxed);
+        SUBS_NOW[1].store(oldest, Relaxed);
+    }
+
     /// Slot `index` is made from record `key` and stays so (0: not). Under
     /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {
@@ -4621,6 +5095,13 @@ impl HostHeap {
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
         self.made.get(index).is_some_and(|key| key != 0)
+    }
+
+    /// The host resource slot `index` shows (for a buffer view: the host
+    /// copy's buffer the card reads through it), if any. For the livery
+    /// probe and refresh (`crate::livery`).
+    pub(crate) fn shown_resource(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept_in(index)
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -4954,6 +5435,25 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     }
     let shadow = crate::shadow::find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+}
+
+/// As [`buffer_copy`], for the livery probe and refresh (`crate::livery`):
+/// the copy if one was made, never making one (`crate::shadow::peek`), and
+/// without [`view_home`]'s exact copy for views off their elements.
+pub(crate) fn buffer_copy_peek(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    if view_extent()
+        && let Some((base, width)) = buffer_extent(view)
+        && address >= base
+        && address - base < width.max(1)
+        && let Some(shadow) = crate::shadow::peek(base, width)
+    {
+        return Some((shadow, address, len));
+    }
+    Some((crate::shadow::peek(address, len)?, address, len))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -5523,6 +6023,19 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // A null view the title made (`VICTORY_NULL_CBV`, recorded as a
+            // view of address 0): a null view here too, not the slot's old one.
+            if address == 0 {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                // SAFETY: slots of our heap; a zero location makes a null view.
+                unsafe {
+                    device.CreateConstantBufferView(Some(&desc), at);
+                    if let Some(twin) = twin {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
+                }
+                return Some(None);
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
@@ -6910,17 +7423,17 @@ mod tests {
         // memory not there, looked at again from frame 6.
         q.recheck(10, w10, 5, (0x1_0000, 4096), 7, 0, 4);
         q.later(11, w11, 5, 1);
-        let (order, known) = q.due_and_census(9).0.ordered_as(100, false, false);
+        let (order, known) = q.due_and_census(9).0.ordered_as(100, false, false, 0);
         let order: Vec<u32> = order.iter().map(|d| d.0).collect();
         assert_eq!(order[..2], [11, 10], "as before: those looked at before first");
         assert!(known[1].is_some());
-        let (order, known) = q.due_and_census(9).0.ordered_as(100, true, false);
+        let (order, known) = q.due_and_census(9).0.ordered_as(100, true, false, 0);
         let slots: Vec<u32> = order.iter().map(|d| d.0).collect();
         assert_eq!(slots, [11, 13, 12, 10]);
         assert_eq!(known.len(), order.len());
         assert!(known[..3].iter().all(Option::is_none));
         assert_eq!(known[3].map(|c| c.2), Some(7));
-        let (order, known) = q.due_and_census(9).0.ordered_as(2, true, false);
+        let (order, known) = q.due_and_census(9).0.ordered_as(2, true, false, 0);
         assert_eq!((order.len(), known.len()), (2, 2));
         assert_eq!(order[1].0, 13);
     }
@@ -6944,23 +7457,144 @@ mod tests {
         for i in 1..4u32 {
             q.written(i, 2, 0, false);
         }
-        let (order, known) = q.due_and_census(10).0.ordered_as(6, false, true);
+        let (order, known) = q.due_and_census(10).0.ordered_as(6, false, true, 0);
         let order: Vec<u32> = order.iter().map(|d| d.0).collect();
         assert_eq!(known.len(), 6);
         assert!(order[0] >= 100, "a slot looked at before comes first: {order:?}");
         assert_eq!(order.iter().filter(|&&i| i < 100).count(), 3, "every fresh slot is reached: {order:?}");
         // Newest write first, then the oldest: slot 109 then 100.
         assert_eq!((order[0], order[2]), (109, 100));
-        let (old, _) = q.due_and_census(10).0.ordered_as(6, false, false);
+        let (old, _) = q.due_and_census(10).0.ordered_as(6, false, false, 0);
         assert!(old.iter().all(|d| d.0 >= 100), "as before: the backlog first");
         // Every slot once, whatever `max`.
-        let (all, _) = q.due_and_census(10).0.ordered_as(100, true, true);
+        let (all, _) = q.due_and_census(10).0.ordered_as(100, true, true, 0);
         let mut slots: Vec<u32> = all.iter().map(|d| d.0).collect();
         slots.sort_unstable();
         slots.dedup();
         assert_eq!(slots.len(), 13);
         assert_eq!(newest_and_oldest(5).collect::<Vec<_>>(), [0, 4, 1, 3, 2]);
         assert_eq!(newest_and_oldest(0).count(), 0);
+    }
+
+    /// A queue with `fresh` slots never served (written in frame 1) and
+    /// rechecks of slots 1000.. uploaded whole, due from frames `dues`.
+    fn queue_with_rechecks(fresh: u32, dues: &[u64]) -> TextureQueue {
+        let mut q = TextureQueue::default();
+        for (i, &due) in dues.iter().enumerate() {
+            let index = 1000 + i as u32;
+            q.written(index, 1, 0, false);
+            let w = q.slots[&index].write;
+            q.recheck(index, w, due, (0x1_0000 * (i as u64 + 1), 4096), 7, 0, 1);
+        }
+        for i in 0..fresh {
+            q.written(i, 1, 0, false);
+        }
+        q
+    }
+
+    /// `VICTORY_RECHECK_SHARE`: with fresh first and turns (the public
+    /// preset) a backlog of fresh slots larger than the pass leaves no room
+    /// for looks again without a share; with one, the longest due looks get
+    /// exactly their share, spread through the pass with the longest due
+    /// first, and what the queue knew of each stays beside it.
+    #[test]
+    fn recheck_share_reserves_the_oldest_rechecks() {
+        // Rechecks due from frames 50, 10, 30, 20, 40 (slots 1000..1005).
+        let dues = [50, 10, 30, 20, 40];
+        let q = queue_with_rechecks(40, &dues);
+        let rechecks = |order: &[(u32, u64)]| order.iter().filter(|d| d.0 >= 1000).map(|d| d.0).collect::<Vec<_>>();
+        let (order, _) = q.due_and_census(100).0.ordered_as(10, true, true, 0);
+        assert_eq!(order.len(), 10);
+        assert!(rechecks(&order).is_empty(), "without a share the backlog fills the pass: {order:?}");
+        // The census of the looks again: five due, the longest due 90 frames.
+        let (due, _) = q.due_and_census(100);
+        assert_eq!((due.rechecks_due, due.oldest_recheck), (5, 90));
+        // 20 % of 10: two, the longest due (slots 1001, due 10; 1003, due 20).
+        let (order, known) = q.due_and_census(100).0.ordered_as(10, true, true, 20);
+        assert_eq!(order.len(), 10);
+        assert_eq!(known.len(), 10);
+        assert_eq!(rechecks(&order), [1001, 1003]);
+        assert_eq!((order[0].0, order[5].0), (1001, 1003), "spread through the pass: {order:?}");
+        for (slot, knew) in order.iter().zip(&known) {
+            assert_eq!(knew.is_some(), slot.0 >= 1000, "what the queue knew stays beside each: {slot:?}");
+        }
+        // Rounded up, and never more than are due or than the pass.
+        assert_eq!(recheck_quota(10, 1, 5), 1);
+        assert_eq!(recheck_quota(4096, 25, 100_000), 1024);
+        assert_eq!(recheck_quota(10, 100, 5), 5);
+        assert_eq!(recheck_quota(10, 50, 0), 0);
+        assert_eq!(recheck_quota(0, 50, 5), 0);
+        let (order, _) = q.due_and_census(100).0.ordered_as(10, true, true, 100);
+        assert_eq!(order.len(), 10);
+        assert_eq!(rechecks(&order).len(), 5, "every look due, then fresh slots: {order:?}");
+        // Every slot at most once, and the pass bounded, whatever the share.
+        for share in [0, 1, 20, 50, 100] {
+            for max in [1, 3, 10, 64] {
+                let (order, known) = q.due_and_census(100).0.ordered_as(max, true, true, share);
+                let mut slots: Vec<u32> = order.iter().map(|d| d.0).collect();
+                assert!(order.len() <= max && known.len() == order.len());
+                slots.sort_unstable();
+                slots.dedup();
+                assert_eq!(slots.len(), order.len(), "share {share} max {max}");
+            }
+        }
+        // Without fresh first the looks stay among the slots looked at
+        // before (served first), the share's ones at the front.
+        let (order, _) = q.due_and_census(100).0.ordered_as(10, false, false, 20);
+        assert_eq!(order[0].0, 1001);
+        assert_eq!(rechecks(&order).len(), 5);
+    }
+
+    /// Under a sustained backlog (each pass serves its fresh slots and the
+    /// title writes as many new ones) a share serves every look again
+    /// within a bounded number of passes, the longest due first; without
+    /// one no look is ever served.
+    #[test]
+    fn recheck_share_drains_rechecks_under_a_sustained_backlog() {
+        let dues: Vec<u64> = (0..12).map(|i| 5 + i).collect();
+        for share in [0u32, 10] {
+            let mut q = queue_with_rechecks(64, &dues);
+            let mut next_fresh = 64u32;
+            let mut served_at = std::collections::BTreeMap::new();
+            for pass in 0..20u64 {
+                let frame = 100 + pass;
+                let (order, _) = q.due_and_census(frame).0.ordered_as(16, true, true, share);
+                assert_eq!(order.len(), 16, "the backlog fills the pass");
+                for (index, write) in order {
+                    if index >= 1000 {
+                        served_at.entry(index).or_insert(pass);
+                    } else {
+                        // A fresh slot served; the title streams in another.
+                        q.written(next_fresh, frame, 0, false);
+                        next_fresh += 1;
+                    }
+                    q.done(index, write);
+                }
+            }
+            if share == 0 {
+                assert!(served_at.is_empty(), "starved without a share: {served_at:?}");
+            } else {
+                // 10 % of 16: two looks a pass, all twelve within six passes,
+                // the longest due (slot 1000) in the first.
+                assert_eq!(served_at.len(), 12, "{served_at:?}");
+                assert!(served_at.values().all(|&p| p < 6), "{served_at:?}");
+                assert_eq!(served_at[&1000], 0);
+                assert_eq!(served_at[&1011], 5);
+            }
+        }
+    }
+
+    /// `VICTORY_RECHECK_SHARE` values: a percent (with or without `%`),
+    /// capped at 100; off, 0, unset or not a number: none.
+    #[test]
+    fn recheck_share_switch_values() {
+        assert_eq!(parse_recheck_share(None), 0);
+        assert_eq!(parse_recheck_share(Some("off")), 0);
+        assert_eq!(parse_recheck_share(Some("0")), 0);
+        assert_eq!(parse_recheck_share(Some("abc")), 0);
+        assert_eq!(parse_recheck_share(Some(" 25 ")), 25);
+        assert_eq!(parse_recheck_share(Some("10%")), 10);
+        assert_eq!(parse_recheck_share(Some("250")), 100);
     }
 
     /// A slot held for lack of room and then given a newer time to be
@@ -7027,6 +7661,44 @@ mod tests {
         assert_eq!(c[4], 15, "the oldest is slot 2's write, not slot 1's");
         for at in [0, 12, 20] {
             assert_eq!(q.due_and_census(at).1, q.census(at));
+        }
+    }
+
+    /// r35 (`VICTORY_QUEUE_SCAN_CHUNK`): the slots due taken in parts, each
+    /// part under its own take of the lock, are the slots due taken at once,
+    /// in the same order, with the same census, whatever the part's size.
+    #[test]
+    fn the_slots_due_taken_in_parts_are_those_taken_at_once() {
+        let mut q = TextureQueue::default();
+        for i in 0..1000u32 {
+            q.written(i * 3 + 1, u64::from(i % 50) + 1, if i % 7 == 0 { 40 } else { 0 }, false);
+        }
+        // Some looked at, some held, some waiting for their memory.
+        let due = q.due(u64::MAX, usize::MAX);
+        for (n, &(index, write)) in due.iter().enumerate().take(300) {
+            match n % 3 {
+                0 => q.later(index, write, 20, 4),
+                1 => q.hold(index, write, 30),
+                _ => q.recheck(index, write, 25, (0x1_0000 + u64::from(index) * 4096, 4096), 7, 0, 10),
+            }
+        }
+        for frame in [0, 10, 21, 26, 31, 45, u64::MAX] {
+            let (whole, census) = q.due_and_census(frame);
+            for chunk in [1usize, 7, 256, 999, 5000] {
+                let mut due = Due::default();
+                let mut c = [q.slots.len() as u64, 0, 0, 0, 0, 0];
+                let mut from = Some(0u32);
+                let mut parts = 0;
+                while let Some(at) = from {
+                    from = q.due_and_census_part(frame, at, chunk, &mut due, &mut c);
+                    parts += 1;
+                }
+                assert_eq!(c, census, "frame {frame}, parts of {chunk}");
+                assert_eq!(parts, q.slots.len().div_ceil(chunk), "each part under one take of the lock");
+                assert_eq!(due.again, whole.again, "frame {frame}, parts of {chunk}");
+                assert_eq!(due.fresh, whole.fresh, "frame {frame}, parts of {chunk}");
+                assert_eq!((due.rechecks_due, due.oldest_recheck), (whole.rechecks_due, whole.oldest_recheck));
+            }
         }
     }
 

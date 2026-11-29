@@ -211,7 +211,10 @@ impl HostList {
         let own = shaders_own(src, len);
         let scratch = match &own {
             Some(_) => None,
-            None if len <= MOST => match self.scratch_at(len as u64) {
+            // (`VICTORY_COPY_ORDER`, tn1 PR #874: larger ones too, when
+            // scratch memory is there; at submission a later copy to the
+            // same bytes reaches this one's readers.)
+            None if len <= MOST || crate::shadow::copy_order() => match self.scratch_at(len as u64) {
                 Some(scratch) => Some(scratch),
                 None => return false,
             },
@@ -250,7 +253,9 @@ impl HostList {
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        // (r33: from shaders' own bytes, a shader write for the dirty
+        // planner's epoch; from the title's, not.)
+        to.gpu_writes_from(self, dst as u64, len as u64, own.is_some());
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,

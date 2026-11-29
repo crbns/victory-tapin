@@ -434,6 +434,11 @@ impl Store {
         }
     }
 
+    /// Whether it reads the memory it stores to (all but a plain move).
+    pub(super) fn reads(&self) -> bool {
+        !matches!(self.op, Op::Put(_))
+    }
+
     /// Whether the loader may make it look before it writes
     /// (`victory_loader::write_sites`, which looks itself): an `or` of a byte
     /// with a constant, a move of 4 bytes or more; of the five bytes a jump

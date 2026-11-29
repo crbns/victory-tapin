@@ -203,6 +203,12 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Whether it may take views from the view heap (or a table at an offset
+    /// it computes) rather than only the table entries the draw's
+    /// preparation walks: the view heap among its programs' parameters;
+    /// true when its code is not known (`crate::host::syncs`,
+    /// `VICTORY_SYNC_NARROW`).
+    pub(crate) heap_views: bool,
 }
 
 #[cfg(windows)]
@@ -360,6 +366,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let heap_views = programs.is_empty()
+        || programs.iter().any(|p| {
+            p.layout.iter().any(|param| param.root == victory_shader::native::RootType::ResourceHeap)
+        });
     let used = programs
         .into_iter()
         .find(|p| {
@@ -379,6 +389,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores,
         stores_by_address,
         picks: Default::default(),
+        heap_views,
     })
 }
 

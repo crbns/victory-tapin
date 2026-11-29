@@ -307,6 +307,23 @@ pub(crate) fn busiest() -> String {
     all.iter().take(16).map(of).collect::<Vec<_>>().join(", ")
 }
 
+/// For the read probe (`crate::shadow::readprobe`): whether the store of the
+/// instruction at `context.Rip`, which faulted at `at`, reads the memory
+/// first (arithmetic with memory, exchanges): `Some(true)`; a plain store,
+/// `Some(false)`; `None` if not understood (vector and string stores among
+/// them).
+pub(crate) fn store_reads(context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) -> Option<bool> {
+    let rip = context.Rip as usize;
+    let mut code = [0u8; 15];
+    let left = 4096 - rip % 4096;
+    let there = crate::host::read_into(rip as *const u8, &mut code) || {
+        let n = left.min(15);
+        n < 15 && crate::host::read_into(rip as *const u8, &mut code[..n])
+    };
+    let store = there.then(|| decode::store(&code, context)).flatten()?;
+    (store.at..store.at.wrapping_add(store.size)).contains(&at).then(|| store.reads())
+}
+
 /// Does the store that faulted at `at`, a byte of a guarded block, beside the
 /// guards; `false` if it is to open the block (and nothing was done).
 pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) -> bool {

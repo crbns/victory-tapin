@@ -1104,7 +1104,8 @@ extern "system" fn present(
                     bounded,
                     loops,
                     unmet,
-                    "LDS in the programs translated so far: accesses given the console's bounds (VICTORY_LDS_BOUNDS=1), atomics in loops left without a meeting of the host waves (VICTORY_LDS_LOOP_ATOMICS=1)"
+                    kept = victory_shader::emit::lds_loop_kept_count(),
+                    "LDS in the programs translated so far: accesses given the console's bounds (VICTORY_LDS_BOUNDS=1), atomics in loops left without a meeting of the host waves (VICTORY_LDS_LOOP_ATOMICS=1), and those kept meeting as their order can be seen (=all: none kept)"
                 );
             }
         }

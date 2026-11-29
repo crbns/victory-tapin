@@ -78,6 +78,29 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// `VICTORY_RAY_COUNT=1` (`lower::ray_count_on`): the root UAV `u<SLOT_RAY_COUNT>` in
+/// [`ROOT_CBV_SPACE`] takes what the ray-tracing node tests found, as the fault notes of
+/// [`SLOT_FAULTS`] take pages: a buffer of the host's, in the PC's memory, that it reads when it
+/// likes. [`RAY_COUNT_SLOTS`] records of [`RAY_COUNT_STRIDE`] dwords, the record of a program by
+/// its container's hash (`lower::ray_count_slot`); dwords [`RAY_CALLS`] to [`RAY_ODD`] of a
+/// record are counts of lanes (wrapping), added to once a wave by its first lane. Off, no shader
+/// names the slot.
+pub const SLOT_RAY_COUNT: u8 = 250;
+/// Records of the [`SLOT_RAY_COUNT`] buffer (record 0: a program without a name, the tests').
+pub const RAY_COUNT_SLOTS: u32 = 1024;
+/// Dwords of a record of the [`SLOT_RAY_COUNT`] buffer.
+pub const RAY_COUNT_STRIDE: u32 = 8;
+/// In a [`SLOT_RAY_COUNT`] record: node tests run (lanes).
+pub const RAY_CALLS: u32 = 0;
+/// Of them, on a node in a page with a copy, with a box child or the triangle hit.
+pub const RAY_HIT: u32 = 1;
+/// Of them, on a node whose first 64 bytes lie in a page without a copy (read as zeros).
+pub const RAY_UNMAPPED: u32 = 2;
+/// Of them, on a node in a page with a copy whose dwords the test read are all zero.
+pub const RAY_ZERO: u32 = 3;
+/// Of them, on a node in a page with a copy that does not decode as a node: kind 6 or 7, a box
+/// child named whose box has a NaN or a minimum above its maximum, a triangle vertex not finite.
+pub const RAY_ODD: u32 = 4;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;

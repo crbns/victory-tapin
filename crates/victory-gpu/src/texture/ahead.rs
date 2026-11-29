@@ -362,6 +362,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
     crate::descriptor::host::flip_now();
 }
 
+/// Whether a host copy's state `ahead` says its first upload was made here
+/// and has run.
+pub(crate) fn done(ahead: &std::sync::atomic::AtomicU8) -> bool {
+    ahead.load(Relaxed) == DONE
+}
+
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {

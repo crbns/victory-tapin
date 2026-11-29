@@ -700,3 +700,181 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+/// `VICTORY_RAY_COUNT` as a test sets it, for this thread until dropped.
+struct Counting;
+
+impl Counting {
+    fn on(on: bool) -> Self {
+        lower::TEST_RAY_COUNT.set(Some(on));
+        Self
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        lower::TEST_RAY_COUNT.set(None);
+    }
+}
+
+#[test]
+fn the_ray_count_off_leaves_the_node_test_as_it_was_and_on_names_its_buffer() {
+    for wide in [true, false] {
+        for (descriptor, memory) in [(Descriptor::Table, false), (WHOLE, false), (WHOLE, true)] {
+            let _memory = memory.then(|| Memory::at(BASE));
+            let plain = build(wide, descriptor).expect("lowers").0;
+            let off = {
+                let _c = Counting::on(false);
+                build(wide, descriptor).expect("lowers").0
+            };
+            // (Validated by `build` when the validator is there.)
+            let on = {
+                let _c = Counting::on(true);
+                build(wide, descriptor).expect("lowers with the count").0
+            };
+            if std::env::var_os("VICTORY_RAY_COUNT").is_none() {
+                assert_eq!(plain.dxil, off.dxil, "unset is off");
+            }
+            assert!(!off.root_uavs.contains(&super::SLOT_RAY_COUNT));
+            assert!(on.root_uavs.contains(&super::SLOT_RAY_COUNT));
+            assert_ne!(on.dxil, off.dxil);
+            // Nothing else is bound differently.
+            let mut uavs = on.root_uavs.clone();
+            uavs.retain(|&s| s != super::SLOT_RAY_COUNT);
+            assert_eq!(uavs, off.root_uavs);
+            assert_eq!(on.root_srvs, off.root_srvs);
+            assert_eq!(on.root_cbvs, off.root_cbvs);
+        }
+    }
+}
+
+#[test]
+fn ray_count_records_are_named_by_the_programs_hash() {
+    assert_eq!(lower::ray_count_slot(""), 0);
+    assert_eq!(lower::ray_count_slot("not a hash at all"), 0);
+    assert_eq!(lower::ray_count_slot("0000000000000000"), 1);
+    let hash = "fedcba9876543210ffff";
+    let slot = lower::ray_count_slot(hash);
+    assert_eq!(slot, lower::ray_count_slot(&hash[..16]), "the first 16 digits");
+    assert_eq!(
+        u64::from(slot),
+        1 + 0xfedc_ba98_7654_3210 % u64::from(super::RAY_COUNT_SLOTS - 1)
+    );
+    assert!((1..super::RAY_COUNT_SLOTS).contains(&slot));
+}
+
+/// The counts the node tests of `batch` must make: calls, hit, unmapped,
+/// zero-filled, odd.
+fn counted(scene: &Scene, batch: &[Case]) -> [u32; 5] {
+    let mut n = [0; 5];
+    for case in batch {
+        let Some((_, kind, _)) = case else { continue };
+        let r = expected(scene, case, true);
+        n[0] += 1;
+        let hit = match kind {
+            4 | 5 => r.iter().any(|&x| x != bvh::NONE),
+            0..=3 => r[0] != f32::INFINITY.to_bits(),
+            _ => false,
+        };
+        n[1] += u32::from(hit);
+        // No node of the scene is zeros or garbage; kinds 6 and 7 are odd.
+        n[4] += u32::from(*kind >= 6);
+    }
+    n
+}
+
+/// Runs the scene with the count on, through `descriptor` (`pointers` as
+/// in [`run`]), the program named `program`, and checks the counts in its
+/// record `slot`. With `outside`, the first batch once more with its first
+/// three nodes moved outside the tests' title memory (`TEST_MEMORY`).
+fn run_counted(wide: bool, descriptor: Descriptor, pointers: u64, program: &str, slot: u32, outside: bool) {
+    let _counting = Counting::on(true);
+    let (shader, _) = lower::with_program(program, || build(wide, descriptor)).expect("lowers with the count");
+    assert_eq!(shader.root_uavs, [super::SLOT_RAY_COUNT]);
+    assert!(shader.root_cbvs.is_empty() && shader.root_srvs.is_empty());
+    let (scene, batches) = scene();
+    let stride = super::RAY_COUNT_STRIDE as usize;
+    let records = slot as usize + 1;
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let (mut got, mut want) = ([0u32; 5], [0u32; 5]);
+        let moved = outside.then(|| batches[0].clone());
+        for (n, batch) in batches.iter().chain(&moved).enumerate() {
+            let mut data = buffer(&scene, batch, pointers);
+            let moved = n == batches.len();
+            if moved {
+                // 2^40 node pointers (2^43 bytes) further: another page.
+                for t in 0..3 {
+                    assert!(batch[t].is_some());
+                    data[t * (RECORD / 4) as usize + 1] += 0x100;
+                }
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(vec![0; 5])),
+                            // The root views follow the user data.
+                            (1, Root::Uav((records * stride) as u32)),
+                        ],
+                        views: &[
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Raw,
+                            },
+                            View::RawUav(4 * THREADS),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            let counts = &out[1];
+            assert!(
+                counts[..slot as usize * stride].iter().all(|&x| x == 0),
+                "{label}: only the program's record is counted into"
+            );
+            let record = &counts[slot as usize * stride..][..stride];
+            for k in 0..5 {
+                got[k] += record[k];
+            }
+            let w = if moved {
+                // Three calls on pages without a copy, which hit nothing.
+                let mut w = counted(&scene, &batch[3..]);
+                w[0] += 3;
+                w[2] += 3;
+                w
+            } else {
+                counted(&scene, batch)
+            };
+            for k in 0..5 {
+                want[k] += w[k];
+            }
+        }
+        assert!(want[1] > 100 && want[0] > want[1] && want[4] == 2, "the scene: {want:?}");
+        assert_eq!(got, want, "{label}: calls, hit, unmapped, zero-filled, odd");
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
+#[test]
+fn the_node_test_counts_what_it_found_on_the_card() {
+    // A host buffer, a program without a name: record 0.
+    run_counted(true, Descriptor::Table, u64::from(NODES), "", 0, false);
+    // Title memory, a named program: its own record; and nodes outside it.
+    let _memory = Memory::at(BASE);
+    run_counted(true, WHOLE, BASE + u64::from(NODES), "0000000000000000", 1, true);
+}

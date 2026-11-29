@@ -137,6 +137,31 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
+    place_checked(start, len, window)
+}
+
+/// r33, stage 3 (`VICTORY_UNIFIED_INPLACE=1`, `crate::unified::inplace_wc`):
+/// a write-combined title buffer that shaders cannot write, in place as
+/// [`place_for`] would put it with `VICTORY_INPLACE=2` (the same checks: not
+/// view memory, private memory committed whole, under `VICTORY_INPLACE_MB`).
+/// `None` leaves the caller to make a copy, as before.
+pub(crate) fn place_read_only(start: u64, len: u64) -> Option<Placed> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let placed = place_checked(start, len, false);
+    match &placed {
+        Some(_) => {
+            crate::unified::INPLACE[0].fetch_add(1, Relaxed);
+            crate::unified::INPLACE[1].fetch_add(len, Relaxed);
+        }
+        None => {
+            crate::unified::INPLACE[2].fetch_add(1, Relaxed);
+        }
+    }
+    placed
+}
+
+/// [`place_for`] once the switch said yes.
+fn place_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -233,6 +258,11 @@ pub(crate) enum From {
 
 /// Opens a heap on memory the process has.
 pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> {
+    // Its pages must have one protection: no guard page of the read probe's.
+    crate::shadow::readprobe::opening_heap(match from {
+        From::Part(at, bytes) => Some((at, bytes)),
+        From::Region(_) | From::Section(_) => None,
+    });
     // SAFETY: the calls take an address or a handle and check both
     // themselves; a refusal is an error code.
     unsafe {
@@ -383,6 +413,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    // `VICTORY_REFRESH_DIRTY`: certificates of every view of these bytes end.
+    crate::host::dirty::views_mapped(section, offset, len);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -1294,7 +1326,8 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    // (r33, stage 3's in place is counted with the rest.)
+    if level() > 0 || crate::unified::inplace_wc().is_some() {
         say();
     }
     if probe_level() == 0 {
