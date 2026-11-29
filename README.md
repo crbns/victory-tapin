@@ -18,7 +18,7 @@ cards, and nothing for cards with less than 8 GB.
 
 ## Contents
 
-[Status](#status-build-r24) ·
+[Status](#status-build-r35) ·
 [Compatibility](#compatibility) ·
 [Benchmarks](#benchmarks) ·
 [How it differs from upstream](#how-it-differs-from-upstream) ·
@@ -32,23 +32,38 @@ cards, and nothing for cards with less than 8 GB.
 [Credits](#credits) ·
 [Licence](#licence)
 
-## Status (build r24)
+## Status (build r35)
 
-The published source is build **r24** ([1dbb8f85](https://github.com/crbns/victory-tapin/commit/1dbb8f85)), with
-the switch set of [`scripts/play-tapin.ps1`](scripts/play-tapin.ps1).
+The published source is build **r35**, with the switch set of [`scripts/play-tapin.ps1`](scripts/play-tapin.ps1).
+What changed since r24 is in the [r35 commit message](https://github.com/crbns/victory-tapin/commit/3dba942c);
+every new feature is behind a switch, off by default, and the launcher turns on the ones r35 was tested with.
 
-| | r24, measured on the PC above |
+| | r35, measured on the PC above |
 |---|---|
-| Frame rate, city driving | **16.7 fps at 6,000-7,500 draws a frame, 15.5 at 7,500-9,000** (r21: 15.4 and 13.8); 14.7 fps over the whole in-world part of the run at 9,296 draws a frame on average |
-| Lows (per-second data) | 1st percentile of per-second fps **11.4** (r21: 9.7); 95th percentile of per-second p95 frame time **120 ms** (r21: 128 ms); longest frame 267 ms (r21: 660 ms) |
-| Video memory | used 6,875 MB median, 7,124 MB at most, against a Windows budget of 7,404 MB median; **over budget in 0 of 172 world seconds** (r21: 155 of 272) |
-| Textures | far fewer wrong or late textures than r21, **not all correct**: see [Benchmarks](#texture-correctness-r21-against-r24) |
-| Bottleneck | the CPU: the submitting thread prepares about 44 ms of work a frame, the card waits for it (0.4 ms a frame waiting for the card) |
-| Crashes | no device removals or crashes in any of the 46 logged runs of builds r8 to r26 (about 4.3 hours in the world); r24 itself has only 4 runs, 19 minutes |
-| Story | prologue and the first mission of Chapter 1 ("Gone Fishing") completed, on an earlier build of this work; testing since then is free roam |
+| Frame rate | **median second 19.9 fps**, 18.2 fps average, at 5,177 draws a frame (median), in a short free-roam run: 54 seconds in the world. At matched draws: 20.6 fps at 4,500-6,000 draws (32 s), 16.9 at 6,000-7,500 (4 s), 16.8 at 7,500-9,000 (9 s); r24 had 16.7 and 15.5 in those two bands, so with so few seconds r35 is **about the same as r24 at the same load**, not faster. The higher headline is a lighter scene |
+| DLSS | **on, performance mode** in this run. The r24 numbers quoted here and in [Benchmarks](#benchmarks) are **without DLSS**, so the two are not measured the same way; in r24, DLSS quality and balanced ran 0 to 1.5 fps slower than no DLSS at matched draws, and saved about 0.4 GB of card memory |
+| Lows (per-second data) | 1st percentile of per-second fps **11.3** (r24: 11.4); 95th percentile of per-second p95 frame time 125 ms (r24: 120 ms); longest frame 225 ms (r24: 267 ms) |
+| Video memory | used 7,022 MB median, 7,274 MB at most, against a Windows budget of 7,389 MB median; **over budget in 0 of 54 world seconds**. The texture-block compaction is what ended the long-session drift in the development runs: over budget in 1,260 of 1,304 s without the drain, 191 of 1,916 s (a 33-minute run) with it, 0 of 262 s with compaction. No r35 session longer than 2 minutes has been run yet, so the long-session result for r35 itself is **not measured** |
+| Bottleneck | the CPU: preparing a frame 38.3 ms (median; r24 44.2 ms, in a heavier scene), the card waits for it (0.4 ms a frame waiting for the card) |
+| Crashes | the 3 runs of r35 (about 9 minutes, two of them with costly diagnostics on) all ended normally, no device removals; builds r8 to r26 had none in 46 runs (about 4.3 hours in the world) |
+| Story | prologue and the first mission of Chapter 1 ("Gone Fishing") completed on an earlier build of this work, and development build r30 (with the texture drain) played the mission "Unwanted Attention" through in a 33-minute run; testing is otherwise free roam |
 
-Headline numbers are from run 20261128-024843 (r24, 5.4 min, 172 world seconds) against 20261128-002351 (r21,
-7.3 min, 272 world seconds); [method and raw data](docs/benchmarks/README.md).
+The run measured (2026-11-28, about 2 minutes) used the launcher's set plus the refresh planner
+(`VICTORY_UNIFIED=1`, `VICTORY_POLLED_CHECK=1`), `VICTORY_COMPARISON_FILTER_FIX=1`, `VICTORY_TEXTURE_SUBSTITUTE_MS=0`
+instead of 250, and diagnostics; the launcher leaves those out (the planner is not proven safe, the filter fix is
+unconfirmed). Its per-second data is not published yet.
+
+**Known to be wrong in r35:**
+
+- **Lime-green vehicles** still appear now and then (one caught in the measured run). Not fixed.
+- **No ray-traced reflections or global illumination on PC**: the game's ray tracing reads an acceleration
+  structure the layer does not build, so every trace finds nothing. Glass, water and car paint reflect little or
+  nothing; bounce light is a screen-space stand-in, and shade and interiors are darker and flatter than on the
+  console.
+- **Flicker**: indoor lighting flickered and the player character's skin glowed white at times in the measured run;
+  textures and materials flicker or pop in some places. Under investigation; not yet traced to a cause.
+- Late or soft textures under memory pressure are fewer since r35 shows no texture before its data has landed,
+  but slots then show a neutral texture until it does.
 
 ## Compatibility
 
@@ -259,6 +274,9 @@ Results on r24 ([1dbb8f85](https://github.com/crbns/victory-tapin/commit/1dbb8f8
 | `victory-formats` | 50 passed, 0 failed, 5 ignored |
 | `victory-shader` | **Does not complete on this PC.** The run (333 tests) aborts with `STATUS_ACCESS_VIOLATION` in `emit::atomic_tests::heap_texture_atomic_widths`, and the unmodified upstream base `eaf40a30` aborts in the same test (checked). Skipping that test, it aborts again in `emit::barycentric_tests::a_pixel_first_lane_loop_serves_helper_lanes`. Cause not found yet; the r7 commit records the suite passing (318 tests) on an earlier tree |
 
+On r35 (the development tree this source was taken from, 2026-11-28): `victory-gpu` 802 passed with the same 2
+known failures, `victory-hle` 195 passed; `victory-shader` was not run.
+
 `cargo xtask policy` (run by the pre-commit hook, `cargo xtask install-hooks`) checks the asset policy.
 
 In-game testing is manual: the [benchmarks](#benchmarks) are free-roam sessions in the city on the PC above, each
@@ -317,15 +335,18 @@ too costly; "diagnostic" means it only measures. The full list of what the launc
 - **Glass, water and car paint reflect nothing** (black or flat): the game's ray-traced reflections do not run.
 - **Shade, porches and interiors too dark and flat**, some interior floors with white patches, single lamps too
   bright at night: the game's ray-traced bounce light does not run, and the stand-in is rough.
+- **Flicker**: indoor lighting flickering, skin glowing white at times, textures and materials flickering or
+  popping in some places (r35). Under investigation.
 - **Late or soft textures under memory pressure**: much reduced since r21, not gone (see the texture table); now and
   then a blank overhead sign or a purple marking.
-- **Faces:** `VICTORY_LDS_BOUNDS=1` (on in the r24 launcher) is reported on other forks (Kemerd PR #14, trustno1
+- **Faces:** `VICTORY_LDS_BOUNDS=1` (on in the launcher) is reported on other forks (Kemerd PR #14, trustno1
   #938) to blank about 25 of the game's face and head programs (heads drawn as eyes and teeth only) unless they
-  are exempted. Not confirmed on
-  this PC; if you see it, start with `-More @{VICTORY_LDS_BOUNDS='0'}`.
+  are exempted. Since r27 those programs are exempted by default (`VICTORY_LDS_BOUNDS_EXEMPT`). If you still see
+  it, start with `-More @{VICTORY_LDS_BOUNDS='0'}`.
 - **CPU-bound:** about 40 to 45 ms a frame in the thread that prepares and sends the game's work; the card waits
   for it. A faster card will not help much.
-- **Long sessions** drift over the memory budget (above), and the first start after a translator change
+- **Long sessions** drifted over the memory budget before the texture-block drain and compaction (see
+  [Stability](#stability)); r35 has not had a long session yet. The first start after a translator change
   re-translates every shader (about 100 s).
 
 ## Evidence
