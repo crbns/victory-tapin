@@ -176,22 +176,57 @@ $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DAT
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
+# The settings.xml the layer will use, found once the way it finds its data folder (VICTORY_DATA_DIR, else
+# [paths] data_dir in VICTORY_CONFIG or victory.toml, else the default; title-settings.ps1 -WhereIs), and used for
+# the edits, the check after the run and the restore. An edit counts as applied only when the helper says it worked.
 $applied = $false
+$titleFile = $null
+$titleNote = 'title settings: left alone (-TitleSettings keep)'
 if ($TitleSettings -eq 'apply') {
-    if ($Res -eq '1080') { & $titleScript -Width 1920 -Height 1080 }
-    elseif ($Res -eq '1440') { & $titleScript -Width 2560 -Height 1440 }
-    & $titleScript -Set $titleSet
-    $applied = $true
+    $titleFile = & $titleScript -WhereIs -Root $repo
+    if ($LASTEXITCODE -ne 0 -or -not $titleFile) {
+        $titleFile = $null
+        $titleNote = 'title settings: not changed (could not tell which settings.xml the layer uses; see above)'
+    } elseif (-not (Test-Path -LiteralPath $titleFile)) {
+        $titleNote = "title settings: not changed (no $titleFile yet; the title writes it on its first run)"
+        $titleFile = $null
+    } else {
+        Write-Host "Title settings: $titleFile"
+        $sized = 0
+        if ($Res -eq '1080') { & $titleScript -Path $titleFile -Width 1920 -Height 1080; $sized = $LASTEXITCODE }
+        elseif ($Res -eq '1440') { & $titleScript -Path $titleFile -Width 2560 -Height 1440; $sized = $LASTEXITCODE }
+        if ($sized -ne 0) { Write-Host "Warning: setting the title's output size failed (exit $sized); it keeps its own." }
+        & $titleScript -Path $titleFile -Set $titleSet
+        if ($LASTEXITCODE -eq 0) {
+            $applied = $true
+            $titleNote = "title settings: $titleFile set $titleSet (output size exit $sized), put back after the run"
+        } else {
+            $titleNote = "title settings: $titleFile NOT changed (the helper's -Set failed, exit $LASTEXITCODE)"
+            Write-Host "Warning: the title's detail settings were not changed (exit $LASTEXITCODE); the run goes on without them."
+        }
+    }
 }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('tapin-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+$writer.WriteLine("# $titleNote")
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
 finally {
-    Pop-Location; $writer.Dispose()
-    if ($applied) { & $titleScript -RestoreSet }
+    Pop-Location
+    if ($applied) {
+        # What the title kept of the edits (it may rewrite them, e.g. its Series S preset), then put back.
+        $kept = ((& $titleScript -Path $titleFile -Check $titleSet 6>&1) | ForEach-Object { "$_" }) -join ' '
+        $writer.WriteLine("# after the run: $kept")
+        Write-Host $kept
+        & $titleScript -Path $titleFile -RestoreSet
+        if ($LASTEXITCODE -ne 0) {
+            $writer.WriteLine("# title settings: restoring $titleFile failed (exit $LASTEXITCODE); its .before-set copy is kept")
+            Write-Host "Warning: putting the title's settings back failed; run scripts\title-settings.ps1 -Path '$titleFile' -RestoreSet"
+        }
+    }
+    $writer.Dispose()
 }
